@@ -19,7 +19,13 @@ async function connect(bin = resolve('test/fake-codex.mjs')): Promise<void> {
   await client.connect(
     new StdioClientTransport({
       command: process.execPath,
-      args: ['--import', 'tsx', 'src/index.ts'],
+      args: [
+        '--import',
+        'tsx',
+        '--import',
+        './test/fake-cloud.mjs',
+        'src/index.ts',
+      ],
       env: {
         PATH: process.env.PATH!,
         CODEX_BIN: bin,
@@ -61,6 +67,7 @@ async function waitFor(runId: unknown, expected: object): Promise<void> {
 test('serves real stdio, stores separate CLI streams and resumes after restart', async () => {
   const { tools } = await client.listTools();
   expect(tools.map((t) => t.name).sort()).toEqual([
+    'environments',
     'events',
     'list',
     'result',
@@ -179,6 +186,48 @@ test('rejects unsafe inputs and detects a missing answer', async () => {
   });
 });
 
+test('lists saved environments whose IDs start accepts', async () => {
+  const { environments } = await call('environments');
+  expect(environments).toEqual([
+    { id: 'asenvcfg_personal', name: 'Personal', scope: 'user' },
+    { id: 'ws~asenvcfg_team', name: 'Team', scope: 'workspace' },
+  ]);
+  const { env } = await call('start', {
+    prompt: 'shared',
+    env: 'ws~asenvcfg_team',
+  });
+  expect(env).toBe('ws~asenvcfg_team');
+});
+
+test(
+  'explains environment failures without leaking the login',
+  { timeout: 15_000 },
+  async () => {
+    const login = (result: object): string => JSON.stringify({ id: 2, result });
+    for (const [file, content, message] of [
+      ['login', login({ authMethod: null, authToken: null }), 'not signed in'],
+      [
+        'login',
+        login({ authMethod: 'apikey', authToken: 'secret' }),
+        'account',
+      ],
+      ['login', login({ authMethod: 'agentIdentity' }), 'agentIdentity'],
+      ['login', '{"id":2,"error":{"message":"secret"}}', 'rejected'],
+      ['rejected', '', 'HTTP 401'],
+      ['malformed', '', 'unknown environment format'],
+    ] as const) {
+      writeFileSync(join(root, file), content);
+      const failed = await client.callTool({ name: 'environments' });
+      rmSync(join(root, file));
+      const text = JSON.stringify(failed.content);
+      expect(failed.isError).toBe(true);
+      expect(text).toContain(message);
+      expect(text).not.toMatch(/secret|private detail/);
+    }
+    expect((await call('environments')).environments).toHaveLength(2);
+  },
+);
+
 test('reports a missing executable and remains responsive', async () => {
   await client.close();
   await connect(join(root, 'missing-codex'));
@@ -189,4 +238,7 @@ test('reports a missing executable and remains responsive', async () => {
   expect(failed.isError).toBe(true);
   expect(JSON.stringify(failed.content)).toContain('CODEX_BIN');
   expect(await call('list')).toMatchObject({ runs: [{ status: 'failed' }] });
+  const environments = await client.callTool({ name: 'environments' });
+  expect(environments.isError).toBe(true);
+  expect(JSON.stringify(environments.content)).toContain('CODEX_BIN');
 });
