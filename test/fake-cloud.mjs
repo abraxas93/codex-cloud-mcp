@@ -23,7 +23,7 @@ const pages = {
   },
   'scope=user&limit=100&omitDraft=true&cursor=a%2Bb': {
     data: [
-      { ...ready, id: 'asenvcfg_setup', name: 'Setup', versionRevision: 1 },
+      { ...ready, id: 'asenvcfg_new', name: 'New', versionRevision: 1 },
       personal,
       { ...personal, id: 'asenvcfg_old', status: 'archived' },
       { id: 'asenvcfg_unready', name: 'Unready', status: 'ready' },
