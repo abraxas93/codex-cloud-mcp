@@ -9,13 +9,27 @@ import { setTimeout } from 'node:timers/promises';
 
 const args = process.argv.slice(2);
 if (args[0] === 'app-server') {
-  await serveLogin();
+  await serveAppServer();
   process.exit();
 }
 const prompt = readFileSync(0, 'utf8');
 const threadId = '01900000-0000-7000-8000-000000000001';
 const output = args[args.indexOf('-o') + 1];
 const resume = prompt === 'continue';
+if (prompt.startsWith('echo')) {
+  // Reports how it was called instead of checking a fixed command line.
+  process.stdout.write(
+    JSON.stringify({ type: 'thread.started', thread_id: threadId }) + '\n',
+  );
+  writeFileSync(
+    output,
+    JSON.stringify({
+      cwd: process.cwd(),
+      args: args.map((arg) => (arg === output ? 'OUTPUT' : arg)),
+    }),
+  );
+  process.exit();
+}
 assert.equal(process.cwd(), process.env.CODEX_CWD);
 assert.deepEqual(args, [
   'exec',
@@ -24,6 +38,9 @@ assert.deepEqual(args, [
   '--json',
   '-o',
   output,
+  ...(resume || prompt.startsWith('Реализуй') || prompt === 'shared'
+    ? ['--skip-git-repo-check']
+    : []),
   ...(prompt.startsWith('Реализуй') ? ['--env', 'env_1'] : []),
   ...(prompt === 'shared' ? ['--env', 'ws~asenvcfg_team'] : []),
   ...(resume ? [threadId] : []),
@@ -47,10 +64,10 @@ if (prompt === 'fail') {
   process.stdout.write('{"type":"turn.completed"}\n');
 }
 
-// Answers the login request like `codex app-server`. A `login` file in the
+// Answers login and model requests like `codex app-server`. A `login` file in the
 // working directory overrides the reported status.
 /* eslint-disable @typescript-eslint/explicit-function-return-type */
-async function serveLogin() {
+async function serveAppServer() {
   assert.deepEqual(args, ['app-server']);
   const send = (message) => {
     process.stdout.write(JSON.stringify(message) + '\n');
@@ -63,6 +80,23 @@ async function serveLogin() {
       assert.equal(params.clientInfo.name, 'codex-cloud-mcp');
       send({ id, result: { userAgent: 'fake' } });
       send({ method: 'remoteControl/status/changed', params: {} });
+    } else if (method === 'model/list') {
+      assert.deepEqual(received, ['initialize', 'initialized', method]);
+      const model = (name, hidden = false) => ({
+        id: name,
+        model: name,
+        displayName: name.toUpperCase(),
+        description: 'About ' + name,
+        hidden,
+        supportedReasoningEfforts: [
+          { reasoningEffort: 'low', description: '' },
+          { reasoningEffort: 'high', description: '' },
+        ],
+        defaultReasoningEffort: 'low',
+      });
+      const data = [model('gpt-6-luna'), model('gpt-6.1-sol')];
+      data.push(model('internal', true));
+      send({ id, result: { data, nextCursor: null } });
     } else if (method === 'getAuthStatus') {
       assert.deepEqual(received, ['initialize', 'initialized', method]);
       assert.deepEqual(params, { includeToken: true, refreshToken: false });

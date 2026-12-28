@@ -16,11 +16,21 @@ import * as z from 'zod/v4';
 
 export const runIdSchema = z.uuid();
 
+export const targets = ['cloud', 'local'] as const;
+export const sandboxes = ['read-only', 'workspace-write'] as const;
+export type Target = (typeof targets)[number];
+export type Sandbox = (typeof sandboxes)[number];
+
 export interface Run {
   runId: string;
   directory: string;
+  target: Target;
   threadId?: string;
   env?: string;
+  cwd?: string;
+  model?: string;
+  effort?: string;
+  sandbox?: Sandbox;
   startedAt: string;
   finishedAt?: string;
   status: 'running' | 'completed' | 'failed' | 'interrupted';

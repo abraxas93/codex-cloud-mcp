@@ -1,7 +1,7 @@
 import type { CallToolResult, McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import type { IContainer } from '../container/index.js';
-import { runIdSchema } from '../services/RunFiles.js';
+import { runIdSchema, sandboxes, targets } from '../services/RunFiles.js';
 
 const prompt = z.string().regex(/\S/);
 // Workspace environment IDs look like `ws~asenvcfg_...`.
@@ -9,6 +9,20 @@ const id = z
   .string()
   .trim()
   .regex(/^[A-Za-z0-9][A-Za-z0-9_~-]{0,255}$/);
+const effort = z
+  .string()
+  .regex(/^[a-z]+$/)
+  .describe('Reasoning effort, such as low, medium or high. See `models`');
+const model = z
+  .string()
+  .trim()
+  .regex(/^[A-Za-z0-9][\w.:/-]{0,255}$/)
+  .describe('Model ID from `models`. Default: the Codex setting');
+const sandbox = z
+  .enum(sandboxes)
+  .describe(
+    'Local only. read-only (default) blocks edits. workspace-write lets Codex edit files in cwd, which must be in a Git repository',
+  );
 const run = z.strictObject({ runId: runIdSchema });
 const readOnly = { readOnlyHint: true, openWorldHint: false };
 const submit = {
@@ -19,7 +33,7 @@ const submit = {
 
 export function registerTools(
   server: McpServer,
-  { cloud, environments, errorService }: IContainer,
+  { runs, models, environments, errorService }: IContainer,
 ): void {
   async function call(
     operation: string,
@@ -40,27 +54,68 @@ export function registerTools(
     'start',
     {
       description:
-        'Start a Codex Cloud conversation. May consume quota. Poll status with the returned local runId.',
+        'Start a Codex conversation in Codex Cloud, or on this computer with target "local". May consume quota. Poll status with the returned runId. A local run can also read files outside cwd: name other repositories by absolute path in the prompt.',
       inputSchema: z.strictObject({
         prompt,
-        env: id
-          .describe('Saved Codex Cloud environment ID from `environments`')
+        target: z
+          .enum(targets)
+          .describe('Where Codex works. Default: cloud')
           .optional(),
+        env: id
+          .describe(
+            'Cloud only. Saved Codex Cloud environment ID from `environments`',
+          )
+          .optional(),
+        cwd: z
+          .string()
+          .describe(
+            'Absolute path to a local directory. Local runs work in it. Cloud runs without env use the GitHub repository of its origin remote. Default: CODEX_CWD or the server directory',
+          )
+          .optional(),
+        model: model.optional(),
+        effort: effort.optional(),
+        sandbox: sandbox.optional(),
       }),
       annotations: submit,
     },
-    (params) => call('start', () => cloud.start(params)),
+    (params) => call('start', () => runs.start(params)),
   );
 
   server.registerTool(
     'resume',
     {
       description:
-        'Send another prompt to a Codex Cloud thread after its previous turn finishes. Starts a new local run. May consume quota.',
-      inputSchema: z.strictObject({ prompt, threadId: z.uuid() }),
+        'Send another prompt to a Codex thread after its previous turn finishes. Creates a new run. May consume quota. Cloud threads keep their model.',
+      inputSchema: z.strictObject({
+        prompt,
+        threadId: z.uuid(),
+        target: z
+          .enum(targets)
+          .describe(
+            'Where the thread lives. Needed only for local threads that this server did not start',
+          )
+          .optional(),
+        cwd: z
+          .string()
+          .describe('Local only. Default: the directory of the previous run')
+          .optional(),
+        model: model.describe('Local only. Model ID from `models`').optional(),
+        effort: effort.optional(),
+        sandbox: sandbox.optional(),
+      }),
       annotations: submit,
     },
-    (params) => call('resume', () => cloud.start(params)),
+    (params) => call('resume', () => runs.resume(params)),
+  );
+
+  server.registerTool(
+    'models',
+    {
+      description:
+        'List models and reasoning efforts that Codex offers for the current login.',
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    () => call('models', () => models.list()),
   );
 
   server.registerTool(
@@ -76,21 +131,20 @@ export function registerTools(
   server.registerTool(
     'list',
     {
-      description: 'List local Codex Cloud runs, newest first.',
+      description: 'List saved cloud and local runs, newest first.',
       annotations: readOnly,
     },
-    () => call('list', () => cloud.list()),
+    () => call('list', () => runs.list()),
   );
 
   server.registerTool(
     'status',
     {
-      description:
-        'Check a local run and get the cloud threadId once available.',
+      description: 'Check a run and get its threadId once available.',
       inputSchema: run,
       annotations: readOnly,
     },
-    ({ runId }) => call('status', () => cloud.status(runId)),
+    ({ runId }) => call('status', () => runs.status(runId)),
   );
 
   server.registerTool(
@@ -105,7 +159,7 @@ export function registerTools(
       annotations: readOnly,
     },
     ({ runId, offset, limit }) =>
-      call('events', () => cloud.events(runId, offset, limit)),
+      call('events', () => runs.events(runId, offset, limit)),
   );
 
   server.registerTool(
@@ -116,6 +170,6 @@ export function registerTools(
       inputSchema: run,
       annotations: readOnly,
     },
-    ({ runId }) => call('result', () => cloud.result(runId)),
+    ({ runId }) => call('result', () => runs.result(runId)),
   );
 }
