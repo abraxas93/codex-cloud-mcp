@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
 import { call, client, connect, failure, root, waitFor } from './client.js';
@@ -105,7 +105,7 @@ test('runs locally read-only by default and resumes in the same place', async ()
   expect(next.args).toEqual([
     ...localArgs('workspace-write', cwd),
     ...['resume', '--json', '-o', 'OUTPUT', '--model', 'gpt-6.1-sol'],
-    ...[threadId, '-'],
+    ...['--effort', 'high', threadId, '-'],
   ]);
   // Write access does not carry over to the next turn.
   const last = await commandOf('resume', { prompt: 'echo', threadId });
@@ -133,4 +133,114 @@ test('keeps the model of a cloud thread and reads runs of older versions', async
     ...['exec', 'resume', '--cloud', '--json', '-o', 'OUTPUT'],
     ...['--skip-git-repo-check', '--effort', 'low', run.threadId, '-'],
   ]);
+});
+
+const usedModel = (args: string[]): string[] =>
+  args.slice(args.indexOf('--model'), args.indexOf('--model') + 4);
+
+test('resumes a local thread with its own model instead of the default', async () => {
+  const local = { prompt: 'echo', target: 'local' };
+  const luna = { model: 'gpt-6-luna', effort: 'low' };
+  const first = await commandOf('start', { ...local, ...luna });
+  const { threadId } = first.run;
+  const resume = { prompt: 'echo', threadId };
+
+  const next = await commandOf('resume', resume);
+  expect(next.run).toMatchObject(luna);
+  expect(usedModel(next.args)).toEqual([
+    ...['--model', 'gpt-6-luna', '--effort', 'low'],
+  ]);
+
+  // An explicit choice wins and becomes the setting of the thread.
+  const changed = await commandOf('resume', { ...resume, effort: 'high' });
+  expect(changed.run).toMatchObject({ model: 'gpt-6-luna', effort: 'high' });
+  const last = await commandOf('resume', { ...resume, model: 'gpt-6.1-sol' });
+  expect(last.run).toMatchObject({ model: 'gpt-6.1-sol', effort: 'high' });
+
+  // An effort that the new model lacks is not carried over.
+  writeFileSync(
+    join(root, 'thread.json'),
+    JSON.stringify({ model: 'gpt-6.1-sol', reasoningEffort: 'ultra' }),
+  );
+  const { args } = await commandOf('resume', {
+    ...resume,
+    model: 'gpt-6-luna',
+  });
+  expect(args).not.toContain('--effort');
+});
+
+test('names the model that Codex chose and resumes runs saved without one', async () => {
+  const { run } = await commandOf('start', { prompt: 'echo', target: 'local' });
+  const chosen = { model: 'gpt-6.1-sol', effort: 'high' };
+  expect(run).toMatchObject(chosen);
+  expect((await call('list')).runs).toMatchObject([chosen]);
+
+  const path = join(String(run.directory), 'run.json');
+  const saved = JSON.parse(readFileSync(path, 'utf8'));
+  delete saved.model;
+  delete saved.effort;
+  writeFileSync(path, JSON.stringify(saved));
+  writeFileSync(
+    join(root, 'thread.json'),
+    JSON.stringify({ model: 'gpt-6-luna', reasoningEffort: 'low' }),
+  );
+  const resume = { prompt: 'echo', threadId: run.threadId };
+  const { args } = await commandOf('resume', resume);
+  expect(usedModel(args)).toEqual([
+    ...['--model', 'gpt-6-luna', '--effort', 'low'],
+  ]);
+});
+
+test('never resumes with an unknown model silently', async () => {
+  const { run } = await commandOf('start', {
+    ...{ prompt: 'echo', target: 'local' },
+    ...{ model: 'gpt-6-luna', effort: 'low' },
+  });
+  const resume = { prompt: 'echo', threadId: run.threadId };
+  // Codex has no record, but the history of this server does.
+  rmSync(join(root, 'thread.json'));
+  const next = await commandOf('resume', resume);
+  expect(next.run).toMatchObject({ model: 'gpt-6-luna', effort: 'low' });
+
+  rmSync(join(root, 'thread.json'));
+  rmSync(join(root, 'runs'), { recursive: true });
+  const local = { ...resume, target: 'local' };
+  expect(await failure('resume', local)).toContain('Pass model');
+  expect((await call('list')).runs).toEqual([]);
+  await commandOf('resume', { ...local, model: 'gpt-6-luna' });
+});
+
+test('records the known model of a cloud thread without sending it', async () => {
+  const luna = { model: 'gpt-6-luna', effort: 'low' };
+  const { run } = await commandOf('start', { prompt: 'echo', ...luna });
+  const next = await commandOf('resume', {
+    prompt: 'echo',
+    threadId: run.threadId,
+  });
+  expect(next.run).toMatchObject(luna);
+  expect(next.args).not.toContain('--model');
+  expect(next.args).not.toContain('--effort');
+});
+
+test('warns about an unavailable cloud environment but not about answers that mention it', async () => {
+  const sentence =
+    'I can’t list the files because the selected environment is unavailable.';
+  const finish = async (args: object): Promise<Record<string, unknown>> => {
+    const { runId } = await call('start', { ...args });
+    await waitFor(runId, { status: 'completed' });
+    return call('status', { runId });
+  };
+  expect(await finish({ prompt: 'say ' + sentence })).toMatchObject({
+    status: 'completed',
+    warning: expect.stringContaining('environment was unavailable'),
+  });
+  for (const args of [
+    { prompt: 'say Done. All tests pass.' },
+    { prompt: 'say I will look at the log.|' + sentence },
+    {
+      prompt: `say ${sentence} ${'This is how the log explains it. '.repeat(9)}`,
+    },
+    { prompt: 'say ' + sentence, target: 'local' },
+  ])
+    expect(await finish(args)).not.toHaveProperty('warning');
 });

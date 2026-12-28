@@ -13,10 +13,11 @@ import {
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { Logger } from '../logger.js';
-import type { ModelService } from './ModelService.js';
+import type { ModelService, ThreadSettings } from './ModelService.js';
 import {
   diagnostic,
   ensureDirectory,
+  environmentWarning,
   findThread,
   page,
   runIdSchema,
@@ -112,6 +113,8 @@ export class RunService {
     process.env.CODEX_CLOUD_DIR || join(homedir(), '.codex-cloud-mcp'),
   );
   private readonly active = new Map<string, ChildProcess>();
+  // Runs that ended, but whose model is still being looked up.
+  private readonly settling = new Map<string, Promise<void>>();
   private closing = false;
 
   constructor(
@@ -125,18 +128,18 @@ export class RunService {
       throw new Error('sandbox applies only to target "local"');
     if (target === 'local' && request.env)
       throw new Error('env applies only to target "cloud"');
-    return this.run(prompt, {
-      ...request,
-      target,
-      cwd: request.cwd ?? defaultCwd(),
-    });
+    const cwd = request.cwd ?? defaultCwd();
+    checkDirectory(cwd);
+    if (request.model) await this.models.check(request.model, request.effort);
+    return this.run(prompt, { ...request, target, cwd });
   }
 
   /** Continues where the thread lives. The history knows that for own runs. */
   async resume({ prompt, ...request }: ResumeRequest): Promise<Run> {
-    const known = this.list().runs.find(
+    const history = this.history().filter(
       (run) => run.threadId === request.threadId,
     );
+    const known = history[0];
     if (known && request.target && request.target !== known.target)
       throw new Error(`This thread belongs to target "${known.target}"`);
     const target = request.target ?? known?.target ?? 'cloud';
@@ -144,16 +147,65 @@ export class RunService {
       throw new Error(
         'A cloud thread keeps its model and environment. resume accepts model, cwd and sandbox only for local threads',
       );
+    if (target === 'cloud')
+      // The cloud keeps both settings itself. Record them without sending them.
+      return this.run(
+        prompt,
+        { ...request, target },
+        {
+          model: history.find((run) => run.model)?.model,
+          effort: history.find((run) => run.effort)?.effort,
+        },
+      );
+    const cwd = request.cwd ?? known?.cwd;
+    if (cwd) checkDirectory(cwd);
+    if (request.model) await this.models.check(request.model, request.effort);
     return this.run(prompt, {
       ...request,
+      ...(await this.localSettings(request, known)),
       target,
-      cwd: request.cwd ?? (target === 'local' ? known?.cwd : undefined),
+      cwd,
     });
   }
 
-  private async run(prompt: string, options: Options): Promise<Run> {
-    if (options.cwd) checkDirectory(options.cwd);
-    if (options.model) await this.models.check(options.model, options.effort);
+  /**
+   * `codex exec resume` falls back to the default model of config.toml, not to
+   * the model of the thread. So a local resume always names the model.
+   */
+  private async localSettings(
+    { threadId, model, effort }: Omit<ResumeRequest, 'prompt'>,
+    known?: Run,
+  ): Promise<ThreadSettings> {
+    if (model && effort) return { model, effort };
+    let saved: ThreadSettings = {};
+    try {
+      saved = await this.models.ofThread(threadId);
+    } catch (error) {
+      this.logger.warn('Cannot read thread settings', {
+        threadId,
+        error: String(error),
+      });
+    }
+    if (!saved.model && known?.model) saved = known;
+    if (!model) {
+      if (!saved.model)
+        throw new Error(
+          'Cannot tell which model this thread used. Pass model to resume it',
+        );
+      return { model: saved.model, effort: effort ?? saved.effort };
+    }
+    // Another model may not know the effort of the previous one.
+    const keeps =
+      saved.effort && (await this.models.supports(model, saved.effort));
+    return { model, effort: keeps ? saved.effort : undefined };
+  }
+
+  /** `inherited` settings are only recorded, not passed to the CLI. */
+  private async run(
+    prompt: string,
+    options: Options,
+    inherited: ThreadSettings = {},
+  ): Promise<Run> {
     if (this.closing) throw new Error('Server is shutting down');
     if (options.target === 'local') options.sandbox ??= 'read-only';
     ensureDirectory(this.root);
@@ -162,6 +214,8 @@ export class RunService {
     mkdirSync(directory, { mode: 0o700 });
     const run: Run = {
       ...options,
+      model: options.model ?? inherited.model,
+      effort: options.effort ?? inherited.effort,
       runId,
       directory,
       ownerPid: process.pid,
@@ -203,11 +257,15 @@ export class RunService {
           const output = lstatSync(join(directory, 'result.md'), {
             throwIfNoEntry: false,
           });
-          if (output?.isFile() && output.size > 0) run.status = 'completed';
-          else run.error = 'Codex exited without writing result.md';
+          if (output?.isFile() && output.size > 0) {
+            run.status = 'completed';
+            if (run.target === 'cloud')
+              run.warning = environmentWarning(directory);
+          } else run.error = 'Codex exited without writing result.md';
         }
         findThread(run);
         save(run);
+        this.settle(run);
       } catch (error) {
         this.logger.error('Cannot finalize run', {
           runId,
@@ -220,7 +278,38 @@ export class RunService {
     return run;
   }
 
-  status(runId: string): Run {
+  /**
+   * Adds the model that Codex chose itself. The run is already saved, so a
+   * failure or a shutdown here loses only this detail.
+   */
+  private settle(run: Run): void {
+    const { runId, target, threadId } = run;
+    if (target !== 'local' || !threadId || this.closing) return;
+    if (run.model && run.effort) return;
+    const lookup = this.models
+      .ofThread(threadId)
+      .then(({ model, effort }) => {
+        run.model ??= model;
+        // Another turn may have changed the thread since. Skip its effort.
+        if (run.model === model) run.effort ??= effort;
+        save(run);
+      })
+      .catch((error: unknown) => {
+        this.logger.warn('Cannot record the model of a run', {
+          runId,
+          error: String(error),
+        });
+      })
+      .finally(() => this.settling.delete(runId));
+    this.settling.set(runId, lookup);
+  }
+
+  async status(runId: string): Promise<Run> {
+    await this.settling.get(runId);
+    return this.load(runId);
+  }
+
+  private load(runId: string): Run {
     const directory = join(this.root, runIdSchema.parse(runId));
     if (!existsSync(directory) || !lstatSync(directory).isDirectory())
       throw new Error('Unknown run: ' + runId);
@@ -242,27 +331,31 @@ export class RunService {
     return run;
   }
 
-  list(): { runs: Run[] } {
+  async list(): Promise<{ runs: Run[] }> {
+    await Promise.all(this.settling.values());
+    return { runs: this.history() };
+  }
+
+  /** Saved runs, newest first. */
+  private history(): Run[] {
     ensureDirectory(this.root);
     const runs: Run[] = [];
     for (const entry of readdirSync(this.root, { withFileTypes: true })) {
       if (!entry.isDirectory() || !runIdSchema.safeParse(entry.name).success)
         continue;
       if (existsSync(join(this.root, entry.name, 'run.json')))
-        runs.push(this.status(entry.name));
+        runs.push(this.load(entry.name));
     }
-    return {
-      runs: runs.sort((a, b) => b.startedAt.localeCompare(a.startedAt)),
-    };
+    return runs.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   }
 
   events(runId: string, offset = 0, limit = 50): ReturnType<typeof page> {
-    const run = this.status(runId);
+    const run = this.load(runId);
     return page(run.directory, offset, limit, run.status === 'running');
   }
 
-  result(runId: string): Run & { result: string | null } {
-    const run = this.status(runId);
+  async result(runId: string): Promise<Run & { result: string | null }> {
+    const run = await this.status(runId);
     return {
       ...run,
       result:

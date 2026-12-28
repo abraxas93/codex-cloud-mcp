@@ -85,7 +85,7 @@ export function registerTools(
     'resume',
     {
       description:
-        'Send another prompt to a Codex thread after its previous turn finishes. Creates a new run. May consume quota. Cloud threads keep their model.',
+        'Send another prompt to a Codex thread after its previous turn finishes. Creates a new run. May consume quota. The thread keeps its model and effort.',
       inputSchema: z.strictObject({
         prompt,
         threadId: z.uuid(),
@@ -99,8 +99,14 @@ export function registerTools(
           .string()
           .describe('Local only. Default: the directory of the previous run')
           .optional(),
-        model: model.describe('Local only. Model ID from `models`').optional(),
-        effort: effort.optional(),
+        model: model
+          .describe(
+            'Local only. Model ID from `models`. Default: the model of the thread',
+          )
+          .optional(),
+        effort: effort
+          .describe('Reasoning effort. Default: the effort of the thread')
+          .optional(),
         sandbox: sandbox.optional(),
       }),
       annotations: submit,
@@ -140,7 +146,8 @@ export function registerTools(
   server.registerTool(
     'status',
     {
-      description: 'Check a run and get its threadId once available.',
+      description:
+        'Check a run and get its threadId once available. A finished local run names its model and effort. A cloud run names them only if they were passed to start or resume. If `warning` is present, read the result before you rely on completed.',
       inputSchema: run,
       annotations: readOnly,
     },
