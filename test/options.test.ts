@@ -1,7 +1,15 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
-import { call, client, connect, failure, root, waitFor } from './client.js';
+import {
+  call,
+  client,
+  connect,
+  failure,
+  makeRepository,
+  root,
+  waitFor,
+} from './client.js';
 
 const localArgs = (sandbox: string, cwd: string): string[] => [
   'exec',
@@ -61,6 +69,8 @@ test('explains bad options without creating a run', async () => {
     [{ ...start, sandbox: 'read-only' }, 'only to target'],
     [{ ...local, env: 'env_1' }, 'only to target'],
     [{ ...local, cwd: 'relative' }, 'absolute'],
+    [{ ...local, branch: 'x' }, 'workspace-write'],
+    [{ ...local, sandbox: 'workspace-write' }, 'inside a Git repository'],
     [{ ...local, cwd: join(root, 'missing') }, 'not an existing directory'],
     [{ ...local, cwd: file }, 'not an existing directory'],
   ] as const) {
@@ -74,7 +84,7 @@ test('explains bad options without creating a run', async () => {
 
 test('runs locally read-only by default and resumes in the same place', async () => {
   const cwd = join(root, 'project');
-  mkdirSync(cwd);
+  makeRepository(cwd);
   const first = await commandOf('start', {
     prompt: 'echo',
     target: 'local',
@@ -102,10 +112,15 @@ test('runs locally read-only by default and resumes in the same place', async ()
     model: 'gpt-6.1-sol',
     sandbox: 'workspace-write',
   });
-  expect(next.args).toEqual([
-    ...localArgs('workspace-write', cwd),
-    ...['resume', '--json', '-o', 'OUTPUT', '--model', 'gpt-6.1-sol'],
-    ...['--effort', 'high', threadId, '-'],
+  // Writing moves the thread to a worktree of its own.
+  const { worktree } = next.run as { worktree: { path: string } };
+  expect(next.cwd).toBe(worktree.path);
+  expect(next.args.slice(0, 3)).toEqual([
+    ...['exec', '--sandbox', 'workspace-write'],
+  ]);
+  expect(next.args.slice(-12)).toEqual([
+    ...['--cd', worktree.path, 'resume', '--json', '-o', 'OUTPUT'],
+    ...['--model', 'gpt-6.1-sol', '--effort', 'high', threadId, '-'],
   ]);
   // Write access does not carry over to the next turn.
   const last = await commandOf('resume', { prompt: 'echo', threadId });
