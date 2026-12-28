@@ -20,12 +20,13 @@ async function shutdown(reason: string, exitCode: number): Promise<void> {
   closing = true;
   logger.info(`Shutting down: ${reason}`);
   try {
-    await handle.close();
+    await Promise.all([handle.close(), container.cloud.close()]);
   } finally {
     process.exit(exitCode);
   }
 }
 
+process.stdin.once('end', () => void shutdown('stdin end', 0));
 process.on('SIGINT', () => void shutdown('SIGINT', 0));
 process.on('SIGTERM', () => void shutdown('SIGTERM', 0));
 process.on('uncaughtException', (error) => {

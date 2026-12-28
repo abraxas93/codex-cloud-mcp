@@ -1,201 +1,88 @@
-# MCP Server Boilerplate
+# Локальный MCP для Codex Cloud
 
-A TypeScript starting point for a [Model Context Protocol](https://modelcontextprotocol.io/) server
-that runs over stdio. It ships three example tools, two resources and one prompt, with tests that
-exercise them through the protocol.
+MCP-клиент запускает этот сервер как локальный процесс и общается с ним через stdio.
+Задание выполняется в Codex Cloud. Сервер передаёт запрос через отдельный stdin
+без shell и запускает `codex exec --cloud --json -o <каталог-запуска>/result.md -`.
+Запуск и продолжение отправляют данные в облако и могут расходовать квоту.
 
-## What it uses
+## Установка
 
-| Part       | Choice                                                                |
-| ---------- | --------------------------------------------------------------------- |
-| Runtime    | Node.js 22 or newer, ES modules                                       |
-| MCP SDK    | `@modelcontextprotocol/server` 2.x (`McpServer`, `serveStdio`)        |
-| Protocol   | Revision `2026-07-28`; clients that still open with `initialize` work |
-| Validation | Zod 4; the SDK validates tool arguments and builds the JSON Schema    |
-| Tests      | Vitest, plus `@modelcontextprotocol/client` for protocol-level tests  |
-| Lint       | ESLint 10 (flat config), typescript-eslint, Prettier                  |
-
-## Quick start
+Нужны Node.js 22+ с npm, доступ к Codex Cloud и Codex CLI с поддержкой `exec --cloud`
+и `exec resume --cloud`. Пример для Linux или macOS с CLI 0.180.0.
 
 ```bash
-git clone https://github.com/abraxas93/mcp-server-boilerplate.git
-cd mcp-server-boilerplate
-npm install
+npm install -g @openai/codex@0.180.0
+codex login
+codex exec --help
+codex exec resume --help
+
+# В каталоге этого MCP
+npm ci
 npm run build
-npm start
 ```
 
-The server talks JSON-RPC on stdin and stdout, so `npm start` prints nothing useful by itself.
-To try it by hand, open the MCP Inspector:
+Войдите через ChatGPT. Проверьте, что в обеих справках есть `--cloud`.
+Старые версии CLI без этого флага завершат запуск с ошибкой.
+Сервер всегда передаёт `--cloud`.
 
-```bash
-npm run inspect
-```
-
-To use it from an MCP client, point the client at the built entry file:
+В конфигурации MCP-клиента замените пути на абсолютные пути вашей машины.
+Укажите в `CODEX_CWD` доверенный Git-репозиторий проекта, для которого создаёте сессии.
 
 ```json
 {
   "mcpServers": {
-    "mcp-server-boilerplate": {
+    "codex-cloud-mcp": {
       "command": "node",
-      "args": ["/absolute/path/to/mcp-server-boilerplate/dist/index.js"]
+      "args": ["/home/user/codex-cloud-mcp/dist/index.js"],
+      "env": {
+        "CODEX_BIN": "/home/user/.local/bin/codex",
+        "CODEX_CWD": "/home/user/project",
+        "CODEX_CLOUD_DIR": "/home/user/.codex-cloud-mcp"
+      }
     }
   }
 }
 ```
 
-## Scripts
+Все три переменные необязательны. По умолчанию сервер ищет `codex` в `PATH`,
+запускает его из рабочего каталога MCP и хранит историю в `~/.codex-cloud-mcp`.
+Путь к CLI покажет `command -v codex`. Клиенту нужен доступ к той же учётной записи
+и настройкам CLI. При необходимости передайте `CODEX_HOME`.
+Для проверки инструментов можно открыть `npm run inspect`. Вызов `list` читает только локальные данные.
 
-| Script                 | What it does                             |
-| ---------------------- | ---------------------------------------- |
-| `npm run dev`          | Run from source and restart on change    |
-| `npm run build`        | Compile `src/` to `dist/`                |
-| `npm start`            | Run the built server                     |
-| `npm test`             | Run the tests once                       |
-| `npm run test:watch`   | Run the tests in watch mode              |
-| `npm run typecheck`    | Type-check `src/` and `test/`            |
-| `npm run lint`         | Run ESLint (`lint:fix` to fix)           |
-| `npm run format:check` | Check formatting (`format` to rewrite)   |
-| `npm run inspect`      | Build, then open the server in Inspector |
+## Работа с сессиями
 
-## Project structure
+1. Вызовите `start` с `{"prompt":"Реализуй модуль авторизации"}`. Опциональный `env` задаёт ID сохранённого облачного окружения. Без него CLI может определить проект по рабочему каталогу.
+2. Сохраните `runId` локального запуска. Ответ `running` означает, что процесс стартовал. Облако ещё может отклонить запрос.
+3. Проверяйте `status` с `{"runId":"<UUID запуска>"}`. Когда CLI напечатает `thread.started`, появится `threadId` облачной сессии. `list` без аргументов покажет запуски в текущем хранилище, включая предыдущие подключения.
+4. Для просмотра событий вызовите `events` с `{"runId":"<UUID запуска>","limit":20}`. Передавайте полученный `nextOffset` в `offset` следующего вызова. Смещение в байтах начинается с нуля, `limit` от 1 до 100, по умолчанию 50. Пока процесс работает, могут появиться новые строки.
+5. Вызовите `result` с тем же `runId`. При `completed` поле `result` содержит финальный Markdown из `result.md`. В остальных состояниях оно равно `null`. В случае `failed` проверьте `error`, `exitCode` и журналы в `directory`.
+6. Чтобы продолжить завершённый диалог, вызовите `resume` с `{"threadId":"<UUID сессии>","prompt":"Добавь тесты"}`. Команда `codex exec resume --cloud` создаст новый запуск со своим `runId`. Файлы предыдущего ответа сохранятся.
 
-```
-src/
-├── index.ts          # Entry point: serves stdio, handles shutdown
-├── server.ts         # createServer(): builds an McpServer and registers everything
-├── config/           # Name, version, LOG_LEVEL
-├── container/        # Dependency container: logger and services
-├── logger.ts         # JSON lines to stderr
-├── services/         # Business logic (MathService) and error mapping (ErrorService)
-├── tools/            # One file per tool, registered in tools/index.ts
-├── resources/        # One file per resource, registered in resources/index.ts
-└── prompts/          # One file per prompt, registered in prompts/index.ts
-test/
-├── add-two-numbers.test.ts   # Unit test of a tool handler with mocked services
-└── server.test.ts            # Client and server linked in memory, through the protocol
-```
+Оставьте MCP подключённым до завершения. При закрытии сервер останавливает свои процессы CLI.
+Статус `interrupted` означает потерю локального наблюдения. Облачная работа может продолжаться.
+Перед повторной отправкой проверьте сессию в Codex Cloud.
 
-`createServer(container)` returns a fresh `McpServer`. The serving entry calls it once per
-connection, so shared state belongs in the container, not in the server instance.
+## Файлы и конфиденциальность
 
-## What is included
+В `CODEX_CLOUD_DIR/<runId>/` сохраняются исходные `events.jsonl` из stdout, `stderr.log`,
+финальный `result.md` при успехе и `run.json` с метаданными. При ошибке CLI файл ответа
+может отсутствовать или быть пустым. Размер одной страницы событий и выдачи результата
+ограничен 1 МиБ. Более крупные данные доступны в самих файлах.
 
-**Tools**
+События, ответы и диагностика могут содержать фрагменты кода и конфиденциальные данные.
+Используйте приватный каталог вне репозитория. Только доверенные клиенты должны иметь
+доступ к MCP. История сохраняется до ручного удаления каталога соответствующего запуска.
 
-| Name       | Arguments                 | Result                                         |
-| ---------- | ------------------------- | ---------------------------------------------- |
-| `echo`     | `text` (string)           | Text                                           |
-| `add`      | `a`, `b` (finite numbers) | Text and `structuredContent: { sum }`          |
-| `get_time` | none                      | Text and `structuredContent: { iso, epochMs }` |
+## Разработка
 
-Each tool declares a `title` and `annotations` (`readOnlyHint` and so on). `add` and `get_time`
-also declare an `outputSchema`.
-
-**Resources**
-
-| URI                    | Type               | Content                            |
-| ---------------------- | ------------------ | ---------------------------------- |
-| `example://hello.txt`  | `text/plain`       | A fixed greeting                   |
-| `config://server-info` | `application/json` | Server name, version, Node version |
-
-**Prompts**
-
-| Name                  | Arguments             | Content                                 |
-| --------------------- | --------------------- | --------------------------------------- |
-| `system-instructions` | `language` (optional) | Role and policy text, as a user message |
-
-## Adding a tool
-
-1. Create `src/tools/my-tool.ts`:
-
-   ```typescript
-   import type {
-     CallToolResult,
-     McpServer,
-   } from '@modelcontextprotocol/server';
-   import * as z from 'zod/v4';
-   import type { IContainer } from '../container/index.js';
-
-   export const myToolInputSchema = z.object({
-     input: z.string().describe('Input parameter'),
-   });
-
-   export type MyToolParams = z.infer<typeof myToolInputSchema>;
-
-   export function myTool(
-     { errorService }: Pick<IContainer, 'errorService'>,
-     params: MyToolParams,
-   ): CallToolResult {
-     try {
-       return { content: [{ type: 'text', text: `Result: ${params.input}` }] };
-     } catch (error) {
-       return errorService.toToolResult(error, {
-         operation: 'my_tool',
-         params,
-       });
-     }
-   }
-
-   export function registerMyTool(
-     server: McpServer,
-     container: IContainer,
-   ): void {
-     server.registerTool(
-       'my_tool',
-       {
-         title: 'My tool',
-         description: 'What this tool does, written for the model',
-         inputSchema: myToolInputSchema,
-         annotations: { readOnlyHint: true },
-       },
-       (params) => myTool(container, params),
-     );
-   }
-   ```
-
-2. Call `registerMyTool(server, container)` in `src/tools/index.ts`.
-3. Add a test. `test/server.test.ts` shows how to call a tool through a real client.
-
-Resources and prompts follow the same pattern with `server.registerResource` and
-`server.registerPrompt`; see `src/resources/` and `src/prompts/`.
-
-## Errors
-
-- **Invalid arguments.** The SDK checks arguments against `inputSchema` before the handler runs
-  and answers with an `isError: true` result that names the bad field. Handlers do not re-validate.
-- **A failure inside a tool.** Return an `isError: true` result so the model can read the message
-  and react. `ErrorService.toToolResult` does this and logs the details to stderr.
-- **Unknown tool, resource or prompt.** The SDK answers with JSON-RPC error `-32602`.
-
-## Logging
-
-On a stdio server stdout carries the protocol, and any other output on it breaks the connection.
-Log through `container.logger`, which writes JSON lines to stderr. ESLint rejects `console.*` for
-this reason. `LOG_LEVEL` (`debug`, `info`, `warn`, `error`) sets the minimum level; the default is
-`info`.
-
-Set environment variables in the MCP client's configuration, or keep them in a `.env` file and
-start with `node --env-file=.env dist/index.js`. See `.env.example`.
-
-## Docker
+Основа — [abraxas93/mcp-server-boilerplate](https://github.com/abraxas93/mcp-server-boilerplate) (ISC).
+Тесты общаются с сервером через stdio и подставляют локальный CLI без сетевых запросов.
 
 ```bash
-docker build -t mcp-server-boilerplate .
-docker run -i --rm mcp-server-boilerplate
+npm run lint
+npm run format:check
+npm run typecheck
+npm run build
+npm test
 ```
-
-Use `-i` without `-t`: the server needs stdin, and a terminal would corrupt the stream. No port is
-published, because the transport is stdio.
-
-## Serving over HTTP
-
-This template serves stdio only. `createServer` is transport-independent, so an HTTP entry point
-can reuse it: see the SDK's [serving guide](https://ts.sdk.modelcontextprotocol.io/v2/serving/http)
-and the adapters `@modelcontextprotocol/node`, `express`, `fastify` and `hono`. A server reachable
-over a network also needs authorization, which this template does not include.
-
-## License
-
-ISC

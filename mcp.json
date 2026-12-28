@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "mcp-server-boilerplate": {
+    "codex-cloud-mcp": {
       "type": "stdio",
       "command": "node",
       "args": ["dist/index.js"]

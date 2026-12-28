@@ -1,8 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { SERVER_NAME, SERVER_VERSION } from './config/index.js';
 import type { IContainer } from './container/index.js';
-import { registerPrompts } from './prompts/index.js';
-import { registerResources } from './resources/index.js';
 import { registerTools } from './tools/index.js';
 
 /**
@@ -15,13 +13,11 @@ export function createServer(container: IContainer): McpServer {
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
       instructions:
-        'Example server: echo, add and get_time tools, two resources and one prompt.',
+        'Track local runs by runId. Resume a Codex Cloud conversation by threadId.',
     },
   );
 
   registerTools(server, container);
-  registerResources(server);
-  registerPrompts(server);
 
   return server;
 }

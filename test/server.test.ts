@@ -1,120 +1,175 @@
-import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
-import createContainer from '../src/container/index.js';
-import type { Logger } from '../src/logger.js';
-import { createServer } from '../src/server.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
-const silentLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-};
+let client: Client;
+let root: string;
 
-/** Exercises the server through the protocol, the way a real client does. */
-describe('server over MCP', () => {
-  let client: Client;
+async function connect(bin = resolve('test/fake-codex.mjs')): Promise<void> {
+  client = new Client({ name: 'test', version: '1' });
+  await client.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: ['--import', 'tsx', 'src/index.ts'],
+      env: {
+        PATH: process.env.PATH!,
+        CODEX_BIN: bin,
+        CODEX_CWD: root,
+        CODEX_CLOUD_DIR: join(root, 'runs'),
+      },
+      stderr: 'pipe',
+    }),
+  );
+}
 
-  beforeEach(async () => {
-    const server = createServer(createContainer({ logger: silentLogger }));
-    const [clientTransport, serverTransport] =
-      InMemoryTransport.createLinkedPair();
-    client = new Client({ name: 'test-client', version: '0.0.0' });
-    await Promise.all([
-      server.connect(serverTransport),
-      client.connect(clientTransport),
-    ]);
+beforeEach(async () => {
+  root = mkdtempSync(join(tmpdir(), 'codex cloud '));
+  await connect();
+});
+afterEach(async () => {
+  await client.close();
+  rmSync(root, { recursive: true, force: true });
+});
+
+async function call(
+  name: string,
+  args: Record<string, unknown> = {},
+): Promise<Record<string, unknown>> {
+  const res = await client.callTool({ name, arguments: args });
+  expect(res.isError, JSON.stringify(res.content)).toBeFalsy();
+  return res.structuredContent as Record<string, unknown>;
+}
+
+async function waitFor(runId: unknown, expected: object): Promise<void> {
+  await vi.waitFor(
+    async () => {
+      expect(await call('status', { runId })).toMatchObject(expected);
+    },
+    { timeout: 3000 },
+  );
+}
+
+test('serves real stdio, stores separate CLI streams and resumes after restart', async () => {
+  const { tools } = await client.listTools();
+  expect(tools.map((t) => t.name).sort()).toEqual([
+    'events',
+    'list',
+    'result',
+    'resume',
+    'start',
+    'status',
+  ]);
+  const prompt = 'Реализуй модуль авторизации\n$(echo hello) "слово"';
+  const { runId, directory, status } = await call('start', {
+    prompt,
+    env: 'env_1',
   });
-
-  afterEach(async () => {
-    await client.close();
+  expect(status).toBe('running');
+  await waitFor(runId, { status: 'completed', exitCode: 0 });
+  const { threadId, result } = await call('result', { runId });
+  expect(result).toBe('## ' + prompt + '\n');
+  const read = (file: string): string =>
+    readFileSync(join(String(directory), file), 'utf8');
+  expect(read('result.md')).toBe(result);
+  expect(read('stderr.log')).toBe('diagnostic\n');
+  expect(
+    read('events.jsonl')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line)),
+  ).toEqual([
+    { type: 'thread.started', thread_id: threadId },
+    { type: 'turn.started' },
+    { type: 'turn.completed' },
+  ]);
+  await client.close();
+  await connect();
+  const next = await call('resume', { threadId, prompt: 'continue' });
+  expect(next.runId).not.toBe(runId);
+  await waitFor(next.runId, { status: 'completed', threadId });
+  expect(await call('list')).toMatchObject({
+    runs: [{ runId: next.runId }, { runId }],
   });
+  expect((await call('result', { runId })).result).toBe(result);
+});
 
-  test('lists tools with schemas and annotations', async () => {
-    const { tools } = await client.listTools();
-
-    expect(tools.map((tool) => tool.name).sort()).toEqual([
-      'add',
-      'echo',
-      'get_time',
-    ]);
-    const add = tools.find((tool) => tool.name === 'add');
-    expect(add?.inputSchema.required).toEqual(['a', 'b']);
-    expect(add?.outputSchema).toBeDefined();
-    expect(add?.annotations?.readOnlyHint).toBe(true);
+test('polls complete events by byte offset while a concurrent run fails', async () => {
+  const { runId, directory } = await call('start', { prompt: 'wait' });
+  const failed = await call('start', { prompt: 'fail' });
+  await waitFor(failed.runId, {
+    status: 'failed',
+    exitCode: 1,
+    threadId: expect.any(String),
+    error: expect.stringContaining('Sign in'),
   });
-
-  test('calls a tool and returns structured content', async () => {
-    const result = await client.callTool({
-      name: 'add',
-      arguments: { a: 2, b: 3 },
-    });
-
-    expect(result.isError).toBeFalsy();
-    expect(result.structuredContent).toEqual({ sum: 5 });
-    expect(result.content).toEqual([{ type: 'text', text: '2 + 3 = 5' }]);
+  expect(await call('result', { runId: failed.runId })).toMatchObject({
+    status: 'failed',
+    result: null,
   });
-
-  test('calls a tool that takes no arguments', async () => {
-    const result = await client.callTool({ name: 'get_time' });
-
-    expect(result.isError).toBeFalsy();
-    expect(result.structuredContent).toEqual({
-      iso: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
-      epochMs: expect.any(Number),
-    });
+  await waitFor(runId, { status: 'running', threadId: expect.any(String) });
+  expect((await call('result', { runId })).result).toBeNull();
+  const first = await call('events', { runId });
+  expect(first.events).toHaveLength(1);
+  expect(first.hasMore).toBe(false);
+  writeFileSync(join(String(directory), 'continue'), '');
+  await waitFor(runId, { status: 'completed' });
+  const second = await call('events', {
+    runId,
+    offset: first.nextOffset,
+    limit: 1,
   });
+  expect(second).toMatchObject({
+    events: [{ type: 'turn.started' }],
+    hasMore: true,
+  });
+  expect(
+    await call('events', { runId, offset: second.nextOffset }),
+  ).toMatchObject({ events: [{ type: 'turn.completed' }], hasMore: false });
+});
 
-  test.each([
-    { name: 'echo', arguments: {} },
-    { name: 'add', arguments: { a: '1', b: 2 } },
-    { name: 'add' },
-  ])('rejects invalid arguments: %o', async (params) => {
-    const outcome = await client.callTool(params).then(
-      (result) => ({ isError: result.isError === true }),
-      () => ({ isError: true }),
+test('records interrupted CLI on stdio shutdown', async () => {
+  const { runId } = await call('start', { prompt: 'wait' });
+  await waitFor(runId, { threadId: expect.any(String) });
+  await client.close();
+  await connect();
+  await waitFor(runId, {
+    status: 'interrupted',
+    finishedAt: expect.any(String),
+  });
+});
+
+test('rejects unsafe inputs and detects a missing answer', async () => {
+  for (const [name, args] of [
+    ['start', { prompt: '   ' }],
+    ['resume', { threadId: '--last', prompt: 'test' }],
+    ['result', { runId: '../outside' }],
+    ['start', { prompt: 'x', env: '--help' }],
+  ] as const) {
+    const failed = await client.callTool({ name, arguments: args }).then(
+      (res) => res.isError,
+      () => true,
     );
-
-    expect(outcome.isError).toBe(true);
+    expect(failed).toBe(true);
+  }
+  expect((await call('list')).runs).toEqual([]);
+  const { runId } = await call('start', { prompt: 'empty' });
+  await waitFor(runId, {
+    status: 'failed',
+    error: expect.stringContaining('result.md'),
   });
+});
 
-  test('rejects an unknown tool', async () => {
-    await expect(client.callTool({ name: 'nope' })).rejects.toThrow();
+test('reports a missing executable and remains responsive', async () => {
+  await client.close();
+  await connect(join(root, 'missing-codex'));
+  const failed = await client.callTool({
+    name: 'start',
+    arguments: { prompt: 'test' },
   });
-
-  test('lists and reads resources', async () => {
-    const { resources } = await client.listResources();
-    expect(resources.map((resource) => resource.uri).sort()).toEqual([
-      'config://server-info',
-      'example://hello.txt',
-    ]);
-
-    const { contents } = await client.readResource({
-      uri: 'config://server-info',
-    });
-    const first = contents[0];
-    expect(first && 'text' in first && JSON.parse(first.text)).toMatchObject({
-      name: 'mcp-server-boilerplate',
-    });
-
-    await expect(client.readResource({ uri: 'x://missing' })).rejects.toThrow();
-  });
-
-  test('lists and renders prompts', async () => {
-    const { prompts } = await client.listPrompts();
-    expect(prompts.map((prompt) => prompt.name)).toEqual([
-      'system-instructions',
-    ]);
-
-    const prompt = await client.getPrompt({
-      name: 'system-instructions',
-      arguments: { language: 'French' },
-    });
-    expect(prompt.messages).toHaveLength(1);
-    expect(prompt.messages[0]?.role).toBe('user');
-    expect(prompt.messages[0]?.content).toMatchObject({
-      type: 'text',
-      text: expect.stringContaining('French'),
-    });
-  });
+  expect(failed.isError).toBe(true);
+  expect(JSON.stringify(failed.content)).toContain('CODEX_BIN');
+  expect(await call('list')).toMatchObject({ runs: [{ status: 'failed' }] });
 });

@@ -1,13 +1,14 @@
 {
-  "name": "mcp-server-boilerplate",
+  "name": "codex-cloud-mcp",
   "version": "3.0.0",
-  "description": "TypeScript MCP server boilerplate",
+  "private": true,
+  "description": "Local stdio MCP server for Codex Cloud tasks",
   "license": "ISC",
   "author": "abraxas93",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
-    "mcp-server-boilerplate": "dist/index.js"
+    "codex-cloud-mcp": "dist/index.js"
   },
   "files": [
     "dist"
@@ -26,7 +27,7 @@
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "inspect": "npm run build && npx @modelcontextprotocol/inspector --config mcp.json --server mcp-server-boilerplate"
+    "inspect": "npm run build && npx @modelcontextprotocol/inspector --config mcp.json --server codex-cloud-mcp"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.6.0",

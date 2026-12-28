@@ -1,0 +1,135 @@
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import * as z from 'zod/v4';
+
+export const runIdSchema = z.uuid();
+
+export interface Run {
+  runId: string;
+  directory: string;
+  threadId?: string;
+  env?: string;
+  startedAt: string;
+  finishedAt?: string;
+  status: 'running' | 'completed' | 'failed' | 'interrupted';
+  exitCode?: number | null;
+  error?: string;
+  ownerPid: number;
+}
+
+export function save(run: Run): void {
+  const path = join(run.directory, 'run.json');
+  const temp = path + '.' + randomUUID();
+  writeFileSync(temp, JSON.stringify(run), { flag: 'wx', mode: 0o600 });
+  renameSync(temp, path);
+}
+
+export function ensureDirectory(path: string): void {
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  if (!lstatSync(path).isDirectory())
+    throw new Error('Unsafe directory: ' + path);
+}
+
+// Use a server-owned directory and fixed filenames. Never follow file symlinks.
+function read<T>(file: string, fn: (fd: number, size: number) => T): T {
+  const fd = openSync(
+    file,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Expected regular file: ' + file);
+    return fn(fd, stat.size);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const maxBytes = 1024 * 1024;
+
+export function textFile(path: string): string {
+  return read(path, (fd, size) => {
+    if (size > maxBytes)
+      throw new Error(
+        'File exceeds the MCP response limit. Read locally: ' + path,
+      );
+    return readFileSync(fd, 'utf8');
+  });
+}
+
+export function diagnostic(directory: string): string {
+  return read(join(directory, 'stderr.log'), (fd, size) => {
+    const buf = Buffer.alloc(Math.min(size, 2048));
+    readSync(fd, buf, 0, buf.length, size - buf.length);
+    return buf.toString().trim();
+  });
+}
+
+interface Page {
+  events: unknown[];
+  nextOffset: number;
+  hasMore: boolean;
+}
+
+// A byte cursor points to the next complete JSONL record. The CLI can be
+// appending a partial UTF-8 sequence when an MCP client polls for new events.
+export function page(
+  directory: string,
+  offset: number,
+  limit: number,
+  running: boolean,
+): Page {
+  return read(join(directory, 'events.jsonl'), (fd, size) => {
+    if (offset > size) throw new Error('Offset exceeds events.jsonl size');
+    const data = Buffer.alloc(Math.min(size - offset, maxBytes));
+    readSync(fd, data, 0, data.length, offset);
+    const events: unknown[] = [];
+    let pos = 0;
+    while (pos < data.length && events.length < limit) {
+      let end = data.indexOf(10, pos);
+      if (end < 0) {
+        if (pos > 0 && data.length === maxBytes) break;
+        if (data.length === maxBytes)
+          throw new Error('Event exceeds 1 MiB. Read events.jsonl locally.');
+        if (running)
+          return { events, nextOffset: offset + pos, hasMore: false };
+        end = data.length;
+      }
+      const line = data.toString('utf8', pos, end);
+      if (line.trim()) events.push(JSON.parse(line));
+      pos = Math.min(end + 1, data.length);
+    }
+    return { events, nextOffset: offset + pos, hasMore: offset + pos < size };
+  });
+}
+
+export function findThread(run: Run): void {
+  if (run.threadId) return;
+  try {
+    // Cloud exec emits thread.started first, before TurnStart is confirmed.
+    read(join(run.directory, 'events.jsonl'), (fd, size) => {
+      const data = Buffer.alloc(Math.min(4096, size));
+      readSync(fd, data);
+      const first = JSON.parse(data.toString().split('\n', 1)[0] ?? '');
+      if (
+        first?.type === 'thread.started' &&
+        typeof first.thread_id === 'string'
+      )
+        run.threadId = first.thread_id;
+    });
+  } catch {
+    // The first line may be incomplete or missing on CLI failure.
+  }
+}
