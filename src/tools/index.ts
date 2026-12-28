@@ -170,7 +170,7 @@ export function registerTools(
     'status',
     {
       description:
-        'Check a run and get its threadId once available. A finished local run names its model and effort. A cloud run names them only if they were passed to start or resume. If `warning` is present, read the result before you rely on completed.',
+        'Check a run and get its threadId once available. A finished local run names its model and effort. A cloud run names them only if they were passed to start or resume. If `warning` is present, read the result before you rely on completed. No `warning` does not prove that the cloud environment was available.',
       inputSchema: run,
       annotations: readOnly,
     },
