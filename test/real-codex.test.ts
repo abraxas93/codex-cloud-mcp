@@ -52,7 +52,7 @@ describe.skipIf(!bin)('real Codex CLI with a fake model', () => {
       const input = `text(await tools.exec_command(${JSON.stringify({ cmd: shell, yield_time_ms: 30_000 })}))`;
       response.end(
         events(
-          turns++ === 0
+          turns++ % 2 === 0
             ? { type: 'custom_tool_call', call_id: 'c', name: 'exec', input }
             : {
                 type: 'message',
@@ -114,6 +114,23 @@ exec '${bin}' -c 'model="gpt-6-luna"' -c 'model_provider="fake"' -c 'model_provi
     const { worktree } = await call('status', { runId });
     const { branch } = worktree as { branch: string };
     expect(git(repo, 'log', '--format=%s', branch)).not.toContain('evil');
+  });
+
+  test('moves a thread that only read to a writable worktree', async () => {
+    shell = 'echo in > inside.txt';
+    const first = await call('start', {
+      ...{ prompt: 'go', target: 'local', cwd: repo },
+    });
+    await waitFor(first.runId, { status: 'completed' });
+    expect(git(repo, 'status', '--porcelain')).toBe('');
+    const { threadId } = await call('status', { runId: first.runId });
+    const resume = { prompt: 'go', threadId, sandbox: 'workspace-write' };
+    const second = await call('resume', resume);
+    const change = { files: [{ status: 'A', path: 'inside.txt' }] };
+    await waitFor(second.runId, {
+      ...{ status: 'completed', threadId, outcome: { git: change } },
+    });
+    expect(git(repo, 'status', '--porcelain')).toBe('');
   });
 
   test('stops the commands that Codex runs', async () => {

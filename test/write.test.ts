@@ -320,7 +320,11 @@ test('two servers share runs, and a run survives the loss of its server', async 
   git(finished.worktree.path, 'reset', '--quiet', finished.worktree.base);
   writeFileSync(
     path,
-    JSON.stringify({ ...finished, status: 'running', ownerPid: 999_999_99 }),
+    // The PID of the lost server now belongs to another process.
+    JSON.stringify({
+      ...{ ...finished, status: 'running', ownerPid: process.pid },
+      ownerStartedAt: '2020-01-01T00:00:00.000Z',
+    }),
   );
   expect(await call('status', { runId: lost.runId })).toMatchObject({
     status: 'completed',

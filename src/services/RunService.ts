@@ -20,7 +20,13 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type { Logger } from '../logger.js';
 import type { ModelService, ThreadSettings } from './ModelService.js';
 import { readReport, writeInstructions } from './Outcome.js';
-import { identify, isRunning, terminate, workingIn } from './Processes.js';
+import {
+  identify,
+  isRunning,
+  terminate,
+  workingIn,
+  type ProcessId,
+} from './Processes.js';
 import {
   diagnostic,
   ensureDirectory,
@@ -220,6 +226,7 @@ export class RunService {
   private readonly settling = new Map<string, Promise<void>>();
   private readonly registry: RunRegistry;
   private closing = false;
+  private self?: ProcessId;
 
   constructor(
     private readonly logger: Logger,
@@ -444,6 +451,11 @@ export class RunService {
     child.once('close', (code, signal) => {
       cancelLimit();
       const finished = this.finish(run, { code, signal })
+        // After a failure here, the next status request tries again.
+        .finally(() => {
+          this.active.delete(runId);
+          this.registry.release(runId);
+        })
         .then(() => this.recordModel(run))
         .catch((error: unknown) => {
           this.logger.error('Cannot finalize run', {
@@ -451,25 +463,27 @@ export class RunService {
             error: String(error),
           });
         })
-        .finally(() => {
-          this.registry.release(runId);
-          this.settling.delete(runId);
-        });
+        .finally(() => this.settling.delete(runId));
       this.settling.set(runId, finished);
     });
     // The CLI may close stdin early on authentication or argument errors.
     child.stdin?.on('error', () => {}).end(prompt);
+    // A short run can end below. The answer still describes the start.
+    const started = { ...run };
     // Without its identity the run works, but it cannot be stopped.
-    run.cli = await identify(child.pid!).catch((error: unknown) => {
+    try {
+      run.cli = await identify(child.pid!);
+      this.self ??= await identify(process.pid);
+      run.ownerStartedAt = this.self?.startedAt;
+    } catch (error) {
       this.logger.warn('Cannot identify the Codex process', {
         runId,
         error: String(error),
       });
-      return undefined;
-    });
-    // A short run may have ended meanwhile. Its final state is saved already.
+    }
+    // After the end, only the final state may be saved.
     if (run.status === 'running') save(run);
-    return run;
+    return { ...started, cli: run.cli };
   }
 
   /** Stops the run when its time is up. Returns a function that cancels it. */
@@ -528,7 +542,6 @@ export class RunService {
       );
     run.finishedAt = new Date().toISOString();
     save(run);
-    this.active.delete(runId);
     rmSync(join(directory, 'tmp'), { recursive: true, force: true });
   }
 

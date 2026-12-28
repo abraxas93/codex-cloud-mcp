@@ -76,11 +76,15 @@ export class RunRegistry {
   }
 
   /** Whether the MCP process that started this run still looks after it. */
-  async hasOwner({ runId, ownerPid, startedAt }: Run): Promise<boolean> {
+  async hasOwner(run: Run): Promise<boolean> {
+    const { runId, ownerPid, ownerStartedAt, startedAt } = run;
     if (ownerPid === process.pid) return this.own.has(runId);
     if (!exists(ownerPid)) return false;
     try {
+      if (ownerStartedAt)
+        return await isRunning({ pid: ownerPid, startedAt: ownerStartedAt });
       const owner = await identify(ownerPid);
+      // Older runs and runs that are just starting have no owner start time.
       // The system reuses PIDs, so a process that started after the run is a
       // different one. `ps` reports whole seconds.
       return (
