@@ -108,7 +108,13 @@ export function page(
         end = data.length;
       }
       const line = data.toString('utf8', pos, end);
-      if (line.trim()) events.push(JSON.parse(line));
+      try {
+        if (line.trim()) events.push(JSON.parse(line));
+      } catch (error) {
+        // If the CLI stopped mid-write, keep prior records and skip only
+        // the unterminated tail. Malformed complete lines still report errors.
+        if (end !== data.length) throw error;
+      }
       pos = Math.min(end + 1, data.length);
     }
     return { events, nextOffset: offset + pos, hasMore: offset + pos < size };

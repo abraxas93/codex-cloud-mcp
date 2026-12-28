@@ -7,7 +7,7 @@ MCP-клиент запускает этот сервер как локальн�
 
 ## Установка
 
-Нужны Node.js 22+ с npm, доступ к Codex Cloud и Codex CLI с поддержкой `exec --cloud`
+Нужны Node.js 22.13+ с npm, доступ к Codex Cloud и Codex CLI с поддержкой `exec --cloud`
 и `exec resume --cloud`. Пример для Linux или macOS с CLI 0.180.0.
 
 ```bash
@@ -75,6 +75,8 @@ npm run build
 доступ к MCP. История сохраняется до ручного удаления каталога соответствующего запуска.
 
 ## Разработка
+
+Для ESLint и Vitest на ветке Node.js 22.x требуется версия 22.13 или новее.
 
 Основа — [abraxas93/mcp-server-boilerplate](https://github.com/abraxas93/mcp-server-boilerplate) (ISC).
 Тесты общаются с сервером через stdio и подставляют локальный CLI без сетевых запросов.

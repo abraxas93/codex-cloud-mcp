@@ -139,6 +139,17 @@ test('records interrupted CLI on stdio shutdown', async () => {
     status: 'interrupted',
     finishedAt: expect.any(String),
   });
+  const page = await call('events', { runId });
+  expect(page).toMatchObject({
+    events: [{ type: 'thread.started' }],
+    hasMore: false,
+  });
+  expect(
+    await call('events', { runId, offset: page.nextOffset }),
+  ).toMatchObject({
+    events: [],
+    hasMore: false,
+  });
 });
 
 test('rejects unsafe inputs and detects a missing answer', async () => {
