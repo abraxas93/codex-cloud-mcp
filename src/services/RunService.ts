@@ -20,7 +20,13 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type { Logger } from '../logger.js';
 import type { ModelService, ThreadSettings } from './ModelService.js';
 import { readReport, writeInstructions } from './Outcome.js';
-import { identify, isRunning, terminate, workingIn } from './Processes.js';
+import {
+  identify,
+  isRunning,
+  terminate,
+  workingIn,
+  type ProcessId,
+} from './Processes.js';
 import {
   diagnostic,
   ensureDirectory,
@@ -209,6 +215,7 @@ export class RunService {
   // Runs that ended, but whose Git state and model are still being recorded.
   private readonly settling = new Map<string, Promise<void>>();
   private closing = false;
+  private self?: ProcessId;
 
   constructor(
     private readonly logger: Logger,
@@ -381,6 +388,8 @@ export class RunService {
     });
     child.once('close', (code, signal) => {
       const finished = this.finish(run, { code, signal })
+        // After a failure here, the next status request tries again.
+        .finally(() => this.active.delete(runId))
         .then(() => this.recordModel(run))
         .catch((error: unknown) => {
           this.logger.error('Cannot finalize run', {
@@ -393,17 +402,22 @@ export class RunService {
     });
     // The CLI may close stdin early on authentication or argument errors.
     child.stdin?.on('error', () => {}).end(prompt);
+    // A short run can end below. The answer still describes the start.
+    const started = { ...run };
     // Without its identity the run works, but it cannot be stopped.
-    run.cli = await identify(child.pid!).catch((error: unknown) => {
+    try {
+      run.cli = await identify(child.pid!);
+      this.self ??= await identify(process.pid);
+      run.ownerStartedAt = this.self?.startedAt;
+    } catch (error) {
       this.logger.warn('Cannot identify the Codex process', {
         runId,
         error: String(error),
       });
-      return undefined;
-    });
-    // A short run may have ended meanwhile. Its final state is saved already.
+    }
+    // After the end, only the final state may be saved.
     if (run.status === 'running') save(run);
-    return run;
+    return { ...started, cli: run.cli };
   }
 
   /** Saves the final state. `exit` is unknown after the owner was lost. */
@@ -444,7 +458,6 @@ export class RunService {
       );
     run.finishedAt = new Date().toISOString();
     save(run);
-    this.active.delete(runId);
     rmSync(join(directory, 'tmp'), { recursive: true, force: true });
   }
 
@@ -490,12 +503,7 @@ export class RunService {
     const run = this.read(runId);
     if (run.status !== 'running') return run;
     findThread(run);
-    // Signal 0 only checks whether another MCP process still owns this run.
-    if (
-      this.active.has(runId) ||
-      (run.ownerPid !== process.pid && isAlive(run.ownerPid))
-    )
-      return run;
+    if (this.active.has(runId) || (await isOwned(run))) return run;
     if (!run.cli) {
       run.status = 'interrupted';
       run.error = `Lost contact with the local CLI. ${interrupted[run.target]}`;
@@ -606,6 +614,15 @@ export class RunService {
     );
     await Promise.all(this.settling.values());
   }
+}
+
+/** Whether another MCP server still takes care of this run. */
+async function isOwned({ ownerPid, ownerStartedAt }: Run): Promise<boolean> {
+  if (ownerPid === process.pid || !isAlive(ownerPid)) return false;
+  // After a restart of the computer, the PID can belong to anything.
+  return ownerStartedAt
+    ? isRunning({ pid: ownerPid, startedAt: ownerStartedAt })
+    : true;
 }
 
 function isAlive(pid: number): boolean {

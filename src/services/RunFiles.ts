@@ -67,6 +67,7 @@ export interface Run {
   stop?: Stop;
   /** The MCP server that started the run. */
   ownerPid: number;
+  ownerStartedAt?: string;
   /** The Codex process. Missing in runs of versions before 3.3.0. */
   cli?: ProcessId;
 }

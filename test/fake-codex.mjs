@@ -14,7 +14,9 @@ if (args[0] === 'app-server') {
   await serveAppServer();
   process.exit();
 }
-const prompt = readFileSync(0, 'utf8');
+// A synchronous read fails with EAGAIN if the prompt has not arrived yet.
+let prompt = '';
+for await (const chunk of process.stdin.setEncoding('utf8')) prompt += chunk;
 const output = args[args.indexOf('-o') + 1];
 const resume = prompt === 'continue';
 if (prompt.startsWith('echo')) {
