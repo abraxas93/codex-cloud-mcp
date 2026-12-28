@@ -1,0 +1,62 @@
+import * as z from 'zod/v4';
+import { askAppServer } from './AppServer.js';
+
+export interface CodexModel {
+  id: string;
+  name: string;
+  description: string;
+  efforts: string[];
+  defaultEffort: string;
+}
+
+const listSchema = z.object({
+  data: z.array(
+    z.object({
+      model: z.string(),
+      displayName: z.string(),
+      description: z.string(),
+      hidden: z.boolean(),
+      supportedReasoningEfforts: z.array(
+        z.object({ reasoningEffort: z.string() }),
+      ),
+      defaultReasoningEffort: z.string(),
+    }),
+  ),
+});
+
+export class ModelService {
+  /** Models that the Codex model picker shows for the current login. */
+  async list(): Promise<{ models: CodexModel[] }> {
+    const result = await askAppServer('models', 'model/list', { limit: 1000 });
+    const parsed = listSchema.safeParse(result);
+    if (!parsed.success)
+      throw new Error('Codex app-server returned an unknown model format');
+    return {
+      models: parsed.data.data
+        .filter((entry) => !entry.hidden)
+        .map((entry) => ({
+          id: entry.model,
+          name: entry.displayName,
+          description: entry.description,
+          efforts: entry.supportedReasoningEfforts.map(
+            (option) => option.reasoningEffort,
+          ),
+          defaultEffort: entry.defaultReasoningEffort,
+        })),
+    };
+  }
+
+  /** Fails before a run exists, so a typo cannot leave a failed run behind. */
+  async check(id: string, effort?: string): Promise<void> {
+    const { models } = await this.list();
+    const model = models.find((entry) => entry.id === id);
+    if (!model)
+      throw new Error(
+        `Unknown model "${id}". Available models: ${models.map((entry) => entry.id).join(', ')}`,
+      );
+    if (effort && !model.efforts.includes(effort))
+      throw new Error(
+        `Model "${id}" does not support effort "${effort}". Available levels: ${model.efforts.join(', ')}`,
+      );
+  }
+}

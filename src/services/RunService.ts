@@ -8,10 +8,12 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
+  statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import type { Logger } from '../logger.js';
+import type { ModelService } from './ModelService.js';
 import {
   diagnostic,
   ensureDirectory,
@@ -21,57 +23,147 @@ import {
   save,
   textFile,
   type Run,
+  type Sandbox,
+  type Target,
 } from './RunFiles.js';
 
-interface Request {
+export interface StartRequest {
   prompt: string;
-  threadId?: string;
+  target?: Target;
   env?: string;
+  cwd?: string;
+  model?: string;
+  effort?: string;
+  sandbox?: Sandbox;
 }
 
-function launch(directory: string, { threadId, env }: Request): ChildProcess {
+export interface ResumeRequest extends Omit<StartRequest, 'env'> {
+  threadId: string;
+}
+
+type Options = Pick<
+  Run,
+  'target' | 'threadId' | 'env' | 'cwd' | 'model' | 'effort' | 'sandbox'
+>;
+
+function cliArguments(directory: string, options: Options): string[] {
+  const { target, threadId, env, cwd, model, effort, sandbox } = options;
   const args = ['exec'];
+  if (target === 'local') {
+    // Always pass the sandbox, so config.toml or a resumed thread cannot widen
+    // it. `never` stops Codex from asking to run a command outside of it.
+    args.push('--sandbox', sandbox ?? 'read-only');
+    args.push('-c', 'approval_policy="never"');
+    if (cwd) args.push('--cd', cwd);
+  }
   if (threadId) args.push('resume');
-  args.push('--cloud', '--json', '-o', join(directory, 'result.md'));
+  if (target === 'cloud') args.push('--cloud');
+  args.push('--json', '-o', join(directory, 'result.md'));
+  // The Git check protects local edits and finds the cloud project. Nothing
+  // else depends on it.
+  if (target === 'cloud' ? threadId || env : sandbox !== 'workspace-write')
+    args.push('--skip-git-repo-check');
   if (env) args.push('--env', env);
+  if (model) args.push('--model', model);
+  if (effort) args.push('--effort', effort);
   if (threadId) args.push(threadId);
   args.push('-');
+  return args;
+}
 
+function launch(directory: string, options: Options): ChildProcess {
   // Child stdout/stderr go directly to disk, separate from the MCP transport.
   const streams: number[] = [];
   try {
     for (const file of ['events.jsonl', 'stderr.log']) {
       streams.push(openSync(join(directory, file), 'wx', 0o600));
     }
-    return spawn(process.env.CODEX_BIN || 'codex', args, {
-      cwd: process.env.CODEX_CWD || process.cwd(),
-      stdio: ['pipe', ...streams],
-    });
+    return spawn(
+      process.env.CODEX_BIN || 'codex',
+      cliArguments(directory, options),
+      {
+        cwd: options.cwd ?? defaultCwd(),
+        stdio: ['pipe', ...streams],
+      },
+    );
   } finally {
     for (const fd of streams) closeSync(fd);
   }
 }
 
-export class CloudService {
+function defaultCwd(): string {
+  return process.env.CODEX_CWD || process.cwd();
+}
+
+function checkDirectory(path: string): void {
+  if (!isAbsolute(path)) throw new Error('cwd must be an absolute path');
+  if (!statSync(path, { throwIfNoEntry: false })?.isDirectory())
+    throw new Error('cwd is not an existing directory: ' + path);
+}
+
+const interrupted: Record<Target, string> = {
+  cloud: 'Check Codex Cloud before retrying.',
+  local:
+    'The local task stopped. Resume its threadId if present, or start again.',
+};
+
+export class RunService {
   private readonly root = resolve(
     process.env.CODEX_CLOUD_DIR || join(homedir(), '.codex-cloud-mcp'),
   );
   private readonly active = new Map<string, ChildProcess>();
   private closing = false;
 
-  constructor(private readonly logger: Logger) {}
+  constructor(
+    private readonly logger: Logger,
+    private readonly models: ModelService,
+  ) {}
 
-  async start(request: Request): Promise<Run> {
+  async start({ prompt, ...request }: StartRequest): Promise<Run> {
+    const target = request.target ?? 'cloud';
+    if (target === 'cloud' && request.sandbox)
+      throw new Error('sandbox applies only to target "local"');
+    if (target === 'local' && request.env)
+      throw new Error('env applies only to target "cloud"');
+    return this.run(prompt, {
+      ...request,
+      target,
+      cwd: request.cwd ?? defaultCwd(),
+    });
+  }
+
+  /** Continues where the thread lives. The history knows that for own runs. */
+  async resume({ prompt, ...request }: ResumeRequest): Promise<Run> {
+    const known = this.list().runs.find(
+      (run) => run.threadId === request.threadId,
+    );
+    if (known && request.target && request.target !== known.target)
+      throw new Error(`This thread belongs to target "${known.target}"`);
+    const target = request.target ?? known?.target ?? 'cloud';
+    if (target === 'cloud' && (request.model || request.cwd || request.sandbox))
+      throw new Error(
+        'A cloud thread keeps its model and environment. resume accepts model, cwd and sandbox only for local threads',
+      );
+    return this.run(prompt, {
+      ...request,
+      target,
+      cwd: request.cwd ?? (target === 'local' ? known?.cwd : undefined),
+    });
+  }
+
+  private async run(prompt: string, options: Options): Promise<Run> {
+    if (options.cwd) checkDirectory(options.cwd);
+    if (options.model) await this.models.check(options.model, options.effort);
     if (this.closing) throw new Error('Server is shutting down');
+    if (options.target === 'local') options.sandbox ??= 'read-only';
     ensureDirectory(this.root);
     const runId = randomUUID();
     const directory = join(this.root, runId);
     mkdirSync(directory, { mode: 0o700 });
     const run: Run = {
+      ...options,
       runId,
       directory,
-      threadId: request.threadId,
-      env: request.env,
       ownerPid: process.pid,
       startedAt: new Date().toISOString(),
       status: 'running',
@@ -79,7 +171,7 @@ export class CloudService {
     save(run);
     let child: ChildProcess;
     try {
-      child = launch(directory, request);
+      child = launch(directory, options);
       this.active.set(runId, child);
       await once(child, 'spawn');
     } catch (error) {
@@ -104,8 +196,7 @@ export class CloudService {
       run.status = this.closing ? 'interrupted' : 'failed';
       try {
         if (this.closing) {
-          run.error =
-            'Local CLI interrupted during server shutdown. Check Codex Cloud before retrying.';
+          run.error = `Local CLI interrupted during server shutdown. ${interrupted[run.target]}`;
         } else if (code !== 0) {
           run.error = `Codex exited (${signal ?? code}): ${diagnostic(directory) || run.error || 'see events.jsonl'}`;
         } else {
@@ -125,7 +216,7 @@ export class CloudService {
       }
     });
     // The CLI may close stdin early on authentication or argument errors.
-    child.stdin?.on('error', () => {}).end(request.prompt);
+    child.stdin?.on('error', () => {}).end(prompt);
     return run;
   }
 
@@ -135,6 +226,8 @@ export class CloudService {
       throw new Error('Unknown run: ' + runId);
     const run: Run = JSON.parse(textFile(join(directory, 'run.json')));
     run.directory = directory;
+    // Runs saved before local runs existed have no target.
+    run.target ??= 'cloud';
     if (run.status === 'running') {
       findThread(run);
       // Signal 0 only checks whether another MCP process still owns this run.
@@ -143,8 +236,7 @@ export class CloudService {
         (run.ownerPid === process.pid || !isAlive(run.ownerPid))
       ) {
         run.status = 'interrupted';
-        run.error =
-          'Lost contact with the local CLI. Check Codex Cloud before retrying.';
+        run.error = `Lost contact with the local CLI. ${interrupted[run.target]}`;
       }
     }
     return run;

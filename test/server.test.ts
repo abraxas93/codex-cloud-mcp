@@ -1,68 +1,7 @@
-import { Client } from '@modelcontextprotocol/client';
-import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import {
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-
-let client: Client;
-let root: string;
-
-async function connect(bin = resolve('test/fake-codex.mjs')): Promise<void> {
-  client = new Client({ name: 'test', version: '1' });
-  await client.connect(
-    new StdioClientTransport({
-      command: process.execPath,
-      args: [
-        '--import',
-        'tsx',
-        '--import',
-        './test/fake-cloud.mjs',
-        'src/index.ts',
-      ],
-      env: {
-        PATH: process.env.PATH!,
-        CODEX_BIN: bin,
-        CODEX_CWD: root,
-        CODEX_CLOUD_DIR: join(root, 'runs'),
-      },
-      stderr: 'pipe',
-    }),
-  );
-}
-
-beforeEach(async () => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), 'codex cloud ')));
-  await connect();
-});
-afterEach(async () => {
-  await client.close();
-  rmSync(root, { recursive: true, force: true });
-});
-
-async function call(
-  name: string,
-  args: Record<string, unknown> = {},
-): Promise<Record<string, unknown>> {
-  const res = await client.callTool({ name, arguments: args });
-  expect(res.isError, JSON.stringify(res.content)).toBeFalsy();
-  return res.structuredContent as Record<string, unknown>;
-}
-
-async function waitFor(runId: unknown, expected: object): Promise<void> {
-  await vi.waitFor(
-    async () => {
-      expect(await call('status', { runId })).toMatchObject(expected);
-    },
-    { timeout: 3000 },
-  );
-}
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { expect, test } from 'vitest';
+import { call, client, connect, root, waitFor } from './client.js';
 
 test('serves real stdio, stores separate CLI streams and resumes after restart', async () => {
   const { tools } = await client.listTools();
@@ -70,6 +9,7 @@ test('serves real stdio, stores separate CLI streams and resumes after restart',
     'environments',
     'events',
     'list',
+    'models',
     'result',
     'resume',
     'start',

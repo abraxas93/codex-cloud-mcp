@@ -20,7 +20,7 @@ async function shutdown(reason: string, exitCode: number): Promise<void> {
   closing = true;
   logger.info(`Shutting down: ${reason}`);
   try {
-    await Promise.all([handle.close(), container.cloud.close()]);
+    await Promise.all([handle.close(), container.runs.close()]);
   } finally {
     process.exit(exitCode);
   }

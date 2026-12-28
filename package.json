@@ -1,8 +1,8 @@
 {
   "name": "codex-cloud-mcp",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "private": true,
-  "description": "Local stdio MCP server for Codex Cloud tasks",
+  "description": "Local stdio MCP server for Codex Cloud and local Codex CLI tasks",
   "license": "ISC",
   "author": "abraxas93",
   "type": "module",
