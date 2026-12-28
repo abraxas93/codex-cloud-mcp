@@ -1,6 +1,12 @@
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
@@ -26,7 +32,7 @@ async function connect(bin = resolve('test/fake-codex.mjs')): Promise<void> {
 }
 
 beforeEach(async () => {
-  root = mkdtempSync(join(tmpdir(), 'codex cloud '));
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'codex cloud ')));
   await connect();
 });
 afterEach(async () => {
