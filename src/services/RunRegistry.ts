@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync } from 'node:fs';
+import { mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { isAlive } from './Processes.js';
+import { identify, isRunning } from './Processes.js';
 import { ensureDirectory, runIdSchema, save, textFile } from './RunFiles.js';
 import type { Run } from './RunFiles.js';
 import type { RunLimits } from './RunLimits.js';
@@ -13,7 +13,7 @@ export interface RequestId {
 }
 
 /** Identifies a request without storing its prompt. */
-export function identify(
+export function identifyRequest(
   requestKey: string | undefined,
   request: object,
 ): RequestId | undefined {
@@ -47,35 +47,59 @@ export class RunRegistry {
    * Creates the run, or returns the ID of the run that already has its key.
    * Call it only while holding the lock.
    */
-  reserve(run: Run, id: RequestId | undefined): string | undefined {
+  async reserve(
+    run: Run,
+    id: RequestId | undefined,
+  ): Promise<string | undefined> {
     const runs = this.saved();
     const existing = id && this.match(runs, id);
     if (existing) return existing;
-    this.limits.checkSlots(runs.filter((other) => this.occupiesSlot(other)));
+    const active: Run[] = [];
+    for (const other of runs)
+      if (await this.occupiesSlot(other)) active.push(other);
+    this.limits.checkSlots(active);
     mkdirSync(run.directory, { mode: 0o700 });
     save(run);
     this.own.add(run.runId);
     return undefined;
   }
 
+  /** The run ended. */
   release(runId: string): void {
     this.own.delete(runId);
   }
 
+  /** Forgets a run whose launch was not even attempted. */
+  cancel(run: Run): void {
+    this.release(run.runId);
+    rmSync(run.directory, { recursive: true, force: true });
+  }
+
   /** Whether the MCP process that started this run still looks after it. */
-  hasOwner({ runId, ownerPid, startedAt }: Run): boolean {
+  async hasOwner({ runId, ownerPid, startedAt }: Run): Promise<boolean> {
     if (ownerPid === process.pid) return this.own.has(runId);
-    return isAlive(ownerPid, Date.parse(startedAt));
+    if (!exists(ownerPid)) return false;
+    try {
+      const owner = await identify(ownerPid);
+      // The system reuses PIDs, so a process that started after the run is a
+      // different one. `ps` reports whole seconds.
+      return (
+        owner !== undefined &&
+        Date.parse(owner.startedAt) <= Date.parse(startedAt) + 2000
+      );
+    } catch {
+      // Without a suitable `ps`, the PID is all there is.
+      return true;
+    }
   }
 
   /** Codex can outlive a crashed MCP process and keep using the quota. */
-  private occupiesSlot(run: Run): boolean {
+  private async occupiesSlot(run: Run): Promise<boolean> {
     if (run.status !== 'running') return false;
-    if (this.hasOwner(run)) return true;
-    return (
-      run.codexPid !== undefined &&
-      isAlive(run.codexPid, Date.parse(run.startedAt) + 10_000)
-    );
+    if (await this.hasOwner(run)) return true;
+    if (!run.cli) return false;
+    const { pid } = run.cli;
+    return isRunning(run.cli).catch(() => exists(pid));
   }
 
   private match(runs: Run[], id: RequestId): string | undefined {
@@ -100,5 +124,15 @@ export class RunRegistry {
         return [];
       }
     });
+  }
+}
+
+function exists(pid: number): boolean {
+  try {
+    // Signal 0 only checks whether the process exists.
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
   }
 }

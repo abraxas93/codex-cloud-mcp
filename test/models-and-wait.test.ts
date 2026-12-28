@@ -17,7 +17,10 @@ test('allows only the listed models', async () => {
     expect(
       await failure('start', { ...request, model: 'gpt-6.1-sol' }),
     ).toContain('not allowed');
-    expect(await failure('start', request)).toContain('Pass model');
+    // Only the local default model can be looked up.
+    expect(await failure('start', request)).toContain(
+      target === 'cloud' ? 'Pass model' : '"gpt-6.1-sol\\" is not allowed',
+    );
   }
   // The cloud does not tell which model this thread uses.
   expect(await failure('resume', { prompt: 'echo', threadId })).toContain(
@@ -64,4 +67,16 @@ test('waits for the end, or says that the run still works', async () => {
   expect(
     await failure('wait', { runId: '01900000-0000-4000-8000-000000000009' }),
   ).toContain('Unknown run');
+});
+
+test('stops waiting when Codex ends with a question', async () => {
+  const steps = [{ answer: 'QUESTION: Which file?' }];
+  const { runId } = await call('start', {
+    prompt: 'script ' + JSON.stringify(steps),
+    target: 'local',
+  });
+  expect(await call('wait', { runId })).toMatchObject({
+    status: 'needs_input',
+    question: expect.stringContaining('Which file?'),
+  });
 });

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
+import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import process from 'node:process';
@@ -43,6 +44,35 @@ if (prompt.startsWith('echo')) {
         reasoningEffort: option('--effort', 'high'),
       }),
     );
+  process.exit();
+}
+if (prompt.startsWith('script ')) {
+  // Runs a list of steps: what Codex would do and what it would report.
+  // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
+  const send = (event) => process.stdout.write(JSON.stringify(event) + '\n');
+  send({ type: 'thread.started', thread_id: threadId });
+  send({ type: 'turn.started' });
+  for (const step of JSON.parse(prompt.slice(7))) {
+    if (step.write) writeFileSync(step.write, step.text ?? 'new\n');
+    if (step.item) send({ type: 'item.completed', item: step.item });
+    if (step.spawn) {
+      // Like a Codex command: a new process group that ignores soft signals.
+      const code = `process.on('SIGTERM',()=>{});process.on('SIGINT',()=>{});
+        require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},1e3)'],{stdio:'ignore'});
+        setInterval(()=>{},1e3)`;
+      const child = spawn(process.execPath, ['-e', code], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      writeFileSync(step.spawn, String(child.pid));
+    }
+    if (step.event) send(step.event);
+    if (step.answer) writeFileSync(output, step.answer);
+    if (step.hang)
+      await new Promise((done) => globalThis.setTimeout(done, 60_000));
+    if (step.exit !== undefined) process.exit(step.exit);
+  }
+  send({ type: 'turn.completed' });
   process.exit();
 }
 if (prompt.startsWith('say ')) {
@@ -128,6 +158,9 @@ async function serveAppServer() {
       const data = [model('gpt-6-luna'), model('gpt-6.1-sol')];
       data.push(model('internal', true));
       send({ id, result: { data, nextCursor: null } });
+    } else if (method === 'config/read') {
+      const config = { model: 'gpt-6.1-sol', model_reasoning_effort: 'high' };
+      send({ id, result: { config } });
     } else if (method === 'thread/read') {
       assert.deepEqual(received, ['initialize', 'initialized', method]);
       assert.deepEqual(params, { threadId });

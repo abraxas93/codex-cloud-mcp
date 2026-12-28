@@ -1,6 +1,7 @@
 import type { Run } from './RunFiles.js';
 
 const defaultMaxRuns = 4;
+const defaultMaxMinutes = 120;
 
 /** Limits come from the environment of each MCP process. */
 export class RunLimits {
@@ -22,6 +23,20 @@ export class RunLimits {
     if (!/^\d{1,6}$/.test(text))
       throw new Error('CODEX_MAX_RUNS must be a whole number, 0 for no limit');
     return Number(text);
+  }
+
+  /** Time limit of one run in minutes, or undefined for none. */
+  minutes(requested?: number): number | undefined {
+    const text = this.env.CODEX_MAX_MINUTES?.trim();
+    if (text && !/^\d{1,5}(\.\d+)?$/.test(text))
+      throw new Error('CODEX_MAX_MINUTES must be a number, 0 for no limit');
+    const limit = text ? Number(text) : defaultMaxMinutes;
+    if (!limit) return requested;
+    if (requested && requested > limit)
+      throw new Error(
+        `maxMinutes cannot exceed the server limit of ${limit}. No run was created`,
+      );
+    return requested ?? limit;
   }
 
   checkModel(model: string | undefined): void {

@@ -5,30 +5,46 @@ import {
   closeSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Logger } from '../logger.js';
 import type { ModelService, ThreadSettings } from './ModelService.js';
-import { RunLimits } from './RunLimits.js';
-import { identify, RunRegistry, type RequestId } from './RunRegistry.js';
+import { readReport, writeInstructions } from './Outcome.js';
+import { identify, isRunning, terminate, workingIn } from './Processes.js';
 import {
   diagnostic,
   ensureDirectory,
   environmentWarning,
   findThread,
   page,
+  requestStop,
   runIdSchema,
   save,
+  stopRequest,
   textFile,
   type Run,
   type Sandbox,
   type Target,
 } from './RunFiles.js';
+import { RunLimits } from './RunLimits.js';
+import { identifyRequest, RunRegistry, type RequestId } from './RunRegistry.js';
+import {
+  createWorktree,
+  discardWorktree,
+  reuseWorktree,
+  saveWork,
+  type Worktree,
+} from './Worktree.js';
 
 export interface StartRequest {
   prompt: string;
@@ -38,8 +54,12 @@ export interface StartRequest {
   model?: string;
   effort?: string;
   sandbox?: Sandbox;
+  /** Where the new branch of a workspace-write run starts. */
+  base?: string;
+  branch?: string;
   task?: string;
   requestKey?: string;
+  maxMinutes?: number;
 }
 
 /** `reused` marks the run of an earlier call with the same requestKey. */
@@ -58,8 +78,27 @@ type Options = Pick<
   | 'model'
   | 'effort'
   | 'sandbox'
+  | 'worktree'
   | 'task'
+  | 'maxMinutes'
 >;
+
+/** `leftovers` are PIDs that still work in the worktree of a stopped run. */
+export type StopResult = Run & { leftovers?: number[] };
+
+// Codex may write only to the worktree and to a private temporary directory.
+// The user configuration could add directories, MCP servers, plugins and rules
+// that work outside of the sandbox, so these runs do not load it.
+const isolation = [
+  ...['--ignore-user-config', '--ignore-rules'],
+  ...['--disable', 'apps', '--disable', 'plugins'],
+  ...[
+    'sandbox_workspace_write.writable_roots=[]',
+    'sandbox_workspace_write.network_access=false',
+    'sandbox_workspace_write.exclude_slash_tmp=true',
+    'developer_instructions=' + JSON.stringify(writeInstructions),
+  ].flatMap((entry) => ['-c', entry]),
+];
 
 function cliArguments(directory: string, options: Options): string[] {
   const { target, threadId, env, cwd, model, effort, sandbox } = options;
@@ -69,6 +108,7 @@ function cliArguments(directory: string, options: Options): string[] {
     // it. `never` stops Codex from asking to run a command outside of it.
     args.push('--sandbox', sandbox ?? 'read-only');
     args.push('-c', 'approval_policy="never"');
+    if (sandbox === 'workspace-write') args.push(...isolation);
     if (cwd) args.push('--cd', cwd);
   }
   if (threadId) args.push('resume');
@@ -89,6 +129,11 @@ function cliArguments(directory: string, options: Options): string[] {
 function launch(directory: string, options: Options): ChildProcess {
   // Child stdout/stderr go directly to disk, separate from the MCP transport.
   const streams: number[] = [];
+  const env = { ...process.env };
+  if (options.worktree) {
+    env.TMPDIR = join(directory, 'tmp');
+    mkdirSync(env.TMPDIR, { mode: 0o700 });
+  }
   try {
     for (const file of ['events.jsonl', 'stderr.log']) {
       streams.push(openSync(join(directory, file), 'wx', 0o600));
@@ -98,12 +143,35 @@ function launch(directory: string, options: Options): ChildProcess {
       cliArguments(directory, options),
       {
         cwd: options.cwd ?? defaultCwd(),
+        env,
+        // A process group of its own, so that `stop` can end all of it.
+        detached: true,
         stdio: ['pipe', ...streams],
       },
     );
   } finally {
     for (const fd of streams) closeSync(fd);
   }
+}
+
+interface Branch {
+  base?: string;
+  branch?: string;
+}
+
+function checkBranchOptions({
+  sandbox,
+  base,
+  branch,
+}: Omit<StartRequest, 'prompt'>): void {
+  if ((base || branch) && sandbox !== 'workspace-write')
+    throw new Error('base and branch apply only to sandbox "workspace-write"');
+}
+
+function contains(parent: string, path: string): boolean {
+  if (!existsSync(path)) return false;
+  const way = relative(parent, realpathSync(path));
+  return !way.startsWith('..') && !isAbsolute(way);
 }
 
 function defaultCwd(): string {
@@ -114,6 +182,27 @@ function checkDirectory(path: string): void {
   if (!isAbsolute(path)) throw new Error('cwd must be an absolute path');
   if (!statSync(path, { throwIfNoEntry: false })?.isDirectory())
     throw new Error('cwd is not an existing directory: ' + path);
+}
+
+// Seen with CLI 0.180.0: an interrupted CLI passes the interrupt on to the
+// cloud, but it prints nothing that would confirm it.
+const cloudStopped =
+  'Codex Cloud was asked to interrupt the turn, but the CLI does not confirm that. A command that already started there may still finish.';
+
+/** Creates a lock file with the PID of its owner. A dead owner loses it. */
+function acquire(path: string): boolean {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(path, String(process.pid), { flag: 'wx', mode: 0o600 });
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const owner = Number(readFileSync(path, 'utf8'));
+      if (owner === process.pid || !owner || isAlive(owner)) return false;
+      rmSync(path, { force: true });
+    }
+  }
+  return false;
 }
 
 const interrupted: Record<Target, string> = {
@@ -127,7 +216,7 @@ export class RunService {
     process.env.CODEX_CLOUD_DIR || join(homedir(), '.codex-cloud-mcp'),
   );
   private readonly active = new Map<string, ChildProcess>();
-  // Runs that ended, but whose model is still being looked up.
+  // Runs that ended, but whose Git state and model are still being recorded.
   private readonly settling = new Map<string, Promise<void>>();
   private readonly registry: RunRegistry;
   private closing = false;
@@ -150,13 +239,23 @@ export class RunService {
       throw new Error('sandbox applies only to target "local"');
     if (target === 'local' && request.env)
       throw new Error('env applies only to target "cloud"');
+    checkBranchOptions(request);
     const cwd = request.cwd ?? defaultCwd();
-    const id = identify(requestKey, { prompt, ...request, target, cwd });
+    const id = identifyRequest(requestKey, { prompt, ...request, target, cwd });
     const existing = this.registry.find(id);
     if (existing) return this.reuse(existing);
     checkDirectory(cwd);
-    this.limits.checkModel(request.model);
-    if (request.model) await this.models.check(request.model, request.effort);
+    if (request.model) {
+      this.limits.checkModel(request.model);
+      await this.models.check(request.model, request.effort);
+    } else {
+      if (
+        request.sandbox === 'workspace-write' ||
+        (target === 'local' && this.limits.models)
+      )
+        Object.assign(request, await this.configuredSettings(request.effort));
+      this.limits.checkModel(request.model);
+    }
     return this.run(prompt, { ...request, target, cwd }, id);
   }
 
@@ -166,10 +265,10 @@ export class RunService {
     requestKey,
     ...request
   }: ResumeRequest): Promise<Submitted> {
-    const id = identify(requestKey, { prompt, ...request });
+    const id = identifyRequest(requestKey, { prompt, ...request });
     const existing = this.registry.find(id);
     if (existing) return this.reuse(existing);
-    const history = this.history().filter(
+    const history = (await this.history()).filter(
       (run) => run.threadId === request.threadId,
     );
     const known = history[0];
@@ -181,6 +280,7 @@ export class RunService {
       throw new Error(
         'A cloud thread keeps its model and environment. resume accepts model, cwd and sandbox only for local threads',
       );
+    checkBranchOptions(request);
     if (target === 'cloud') {
       // The cloud keeps both settings itself. Record them without sending them.
       const inherited = {
@@ -195,7 +295,40 @@ export class RunService {
     if (request.model) await this.models.check(request.model, request.effort);
     const settings = await this.localSettings(request, known);
     this.limits.checkModel(settings.model);
-    return this.run(prompt, { ...request, ...settings, target, cwd, task }, id);
+    // A thread keeps its branch, unless it now has to work somewhere else.
+    const previous = history.find((run) => run.worktree)?.worktree;
+    let worktree: Worktree | undefined;
+    if (request.sandbox === 'workspace-write' && previous && cwd)
+      if (contains(previous.path, cwd)) {
+        if (request.base || request.branch)
+          throw new Error(
+            `This thread already has the branch ${previous.branch}. Omit base and branch, or pass another cwd`,
+          );
+        await this.checkIdle(previous);
+        worktree = await reuseWorktree(previous);
+      }
+    return this.run(
+      prompt,
+      { ...request, ...settings, target, cwd, worktree, task },
+      id,
+    );
+  }
+
+  private async checkIdle(worktree: Worktree): Promise<void> {
+    const busy = (await this.history()).find(
+      (run) => run.status === 'running' && run.worktree?.path === worktree.path,
+    );
+    if (busy)
+      throw new Error(`Run ${busy.runId} still works in ${worktree.path}`);
+  }
+
+  /** Write runs skip config.toml, so its model has to be passed on. */
+  private async configuredSettings(effort?: string): Promise<ThreadSettings> {
+    const configured = await this.models.configured();
+    return {
+      model: configured.model,
+      effort: effort ?? configured.effort,
+    };
   }
 
   /**
@@ -237,10 +370,11 @@ export class RunService {
   /** `inherited` settings are only recorded, not passed to the CLI. */
   private async run(
     prompt: string,
-    options: Options,
+    { base, branch, ...options }: Options & Branch,
     id: RequestId | undefined,
     inherited: ThreadSettings = {},
   ): Promise<Submitted> {
+    options.maxMinutes = this.limits.minutes(options.maxMinutes);
     if (options.target === 'local') options.sandbox ??= 'read-only';
     const runId = randomUUID();
     const directory = join(this.root, runId);
@@ -255,12 +389,29 @@ export class RunService {
       startedAt: new Date().toISOString(),
       status: 'running',
     };
-    // Nothing between this check and the launch lets a shutdown in.
-    const existing = await this.registry.lock.hold(() => {
-      if (this.closing) throw new Error('Server is shutting down');
-      return this.registry.reserve(run, id);
-    });
+    const existing = await this.registry.lock.hold(() =>
+      this.registry.reserve(run, id),
+    );
     if (existing) return this.reuse(existing);
+    let created: Awaited<ReturnType<typeof createWorktree>> | undefined;
+    try {
+      if (options.sandbox === 'workspace-write' && !options.worktree)
+        created = await createWorktree(
+          options.cwd ?? defaultCwd(),
+          join(this.root, 'worktrees', runId),
+          branch ?? 'codex/' + runId.slice(0, 8),
+          base,
+        );
+      // Nothing between this check and the launch lets a shutdown in.
+      if (this.closing) throw new Error('Server is shutting down');
+      Object.assign(options, created);
+      Object.assign(run, created);
+      save(run);
+    } catch (error) {
+      if (created) await discardWorktree(created.worktree);
+      this.registry.cancel(run);
+      throw error;
+    }
     let child: ChildProcess;
     try {
       child = launch(directory, options);
@@ -272,6 +423,10 @@ export class RunService {
       // Codex never saw the request, so the same key may try again.
       delete run.requestKey;
       delete run.requestHash;
+      if (created) {
+        await discardWorktree(created.worktree);
+        delete run.worktree;
+      }
       run.status = 'failed';
       run.error = String(error);
       run.finishedAt = new Date().toISOString();
@@ -282,71 +437,121 @@ export class RunService {
       );
     }
 
-    run.codexPid = child.pid;
-    save(run);
     child.on('error', (error) => {
       run.error = error.message;
     });
+    const cancelLimit = this.limitTime(run);
     child.once('close', (code, signal) => {
-      this.active.delete(runId);
-      this.registry.release(runId);
-      run.exitCode = code;
-      run.finishedAt = new Date().toISOString();
-      run.status = this.closing ? 'interrupted' : 'failed';
-      try {
-        if (this.closing) {
-          run.error = `Local CLI interrupted during server shutdown. ${interrupted[run.target]}`;
-        } else if (code !== 0) {
-          run.error = `Codex exited (${signal ?? code}): ${diagnostic(directory) || run.error || 'see events.jsonl'}`;
-        } else {
-          const output = lstatSync(join(directory, 'result.md'), {
-            throwIfNoEntry: false,
+      cancelLimit();
+      const finished = this.finish(run, { code, signal })
+        .then(() => this.recordModel(run))
+        .catch((error: unknown) => {
+          this.logger.error('Cannot finalize run', {
+            runId,
+            error: String(error),
           });
-          if (output?.isFile() && output.size > 0) {
-            run.status = 'completed';
-            if (run.target === 'cloud')
-              run.warning = environmentWarning(directory);
-          } else run.error = 'Codex exited without writing result.md';
-        }
-        findThread(run);
-        save(run);
-        this.settle(run);
-      } catch (error) {
-        this.logger.error('Cannot finalize run', {
-          runId,
-          error: String(error),
+        })
+        .finally(() => {
+          this.registry.release(runId);
+          this.settling.delete(runId);
         });
-      }
+      this.settling.set(runId, finished);
     });
     // The CLI may close stdin early on authentication or argument errors.
     child.stdin?.on('error', () => {}).end(prompt);
+    // Without its identity the run works, but it cannot be stopped.
+    run.cli = await identify(child.pid!).catch((error: unknown) => {
+      this.logger.warn('Cannot identify the Codex process', {
+        runId,
+        error: String(error),
+      });
+      return undefined;
+    });
+    // A short run may have ended meanwhile. Its final state is saved already.
+    if (run.status === 'running') save(run);
     return run;
+  }
+
+  /** Stops the run when its time is up. Returns a function that cancels it. */
+  private limitTime({ runId, maxMinutes }: Run): () => void {
+    if (!maxMinutes) return () => {};
+    const expire = (): void => {
+      this.stop(runId, `Time limit of ${maxMinutes} min reached`).catch(
+        (error: unknown) => {
+          this.logger.error('Cannot stop a run at its time limit', {
+            runId,
+            error: String(error),
+          });
+          if (this.active.has(runId)) timer = setTimeout(expire, 60_000);
+        },
+      );
+    };
+    let timer = setTimeout(expire, maxMinutes * 60_000);
+    return () => clearTimeout(timer);
+  }
+
+  /** Saves the final state. `exit` is unknown after the owner was lost. */
+  private async finish(
+    run: Run,
+    exit?: { code: number | null; signal: NodeJS.Signals | null },
+  ): Promise<void> {
+    const { runId, directory, worktree } = run;
+    const report = await readReport(directory);
+    const done =
+      report.answered && (exit ? exit.code === 0 : report.turn === 'completed');
+    run.stop = stopRequest(directory);
+    run.exitCode = exit?.code;
+    if (done) {
+      run.status = report.question ? 'needs_input' : 'completed';
+      run.question = report.question;
+      run.warning =
+        run.target === 'cloud' ? environmentWarning(directory) : undefined;
+    } else if (run.stop) {
+      run.status = 'stopped';
+      if (run.target === 'cloud') run.warning = cloudStopped;
+    } else if (exit ? this.closing : report.turn !== 'failed') {
+      run.status = 'interrupted';
+      run.error = `Local CLI interrupted during server shutdown. ${interrupted[run.target]}`;
+    } else {
+      run.status = 'failed';
+      run.error =
+        exit?.code === 0
+          ? 'Codex exited without writing result.md'
+          : `Codex exited (${exit?.signal ?? exit?.code ?? 'unknown code'}): ${report.error || diagnostic(directory) || run.error || 'see events.jsonl'}`;
+    }
+    findThread(run);
+    run.outcome = { tests: report.tests };
+    if (worktree)
+      run.outcome.git = await saveWork(
+        worktree,
+        `Save the work of Codex run ${runId}\n\nStatus: ${run.status}`,
+      );
+    run.finishedAt = new Date().toISOString();
+    save(run);
+    this.active.delete(runId);
+    rmSync(join(directory, 'tmp'), { recursive: true, force: true });
   }
 
   /**
    * Adds the model that Codex chose itself. The run is already saved, so a
    * failure or a shutdown here loses only this detail.
    */
-  private settle(run: Run): void {
+  private async recordModel(run: Run): Promise<void> {
     const { runId, target, threadId } = run;
     if (target !== 'local' || !threadId || this.closing) return;
     if (run.model && run.effort) return;
-    const lookup = this.models
-      .ofThread(threadId)
-      .then(({ model, effort }) => {
-        run.model ??= model;
-        // Another turn may have changed the thread since. Skip its effort.
-        if (run.model === model) run.effort ??= effort;
-        save(run);
-      })
-      .catch((error: unknown) => {
-        this.logger.warn('Cannot record the model of a run', {
-          runId,
-          error: String(error),
-        });
-      })
-      .finally(() => this.settling.delete(runId));
-    this.settling.set(runId, lookup);
+    try {
+      const { model, effort } = await this.models.ofThread(threadId);
+      run.model ??= model;
+      // Another turn may have changed the thread since. Skip its effort.
+      if (run.model === model) run.effort ??= effort;
+      save(run);
+    } catch (error) {
+      this.logger.warn('Cannot record the model of a run', {
+        runId,
+        error: String(error),
+      });
+    }
   }
 
   async status(runId: string): Promise<Run> {
@@ -354,7 +559,7 @@ export class RunService {
     return this.load(runId);
   }
 
-  private load(runId: string): Run {
+  private read(runId: string): Run {
     const directory = join(this.root, runIdSchema.parse(runId));
     if (!existsSync(directory) || !lstatSync(directory).isDirectory())
       throw new Error('Unknown run: ' + runId);
@@ -362,14 +567,63 @@ export class RunService {
     run.directory = directory;
     // Runs saved before local runs existed have no target.
     run.target ??= 'cloud';
-    if (run.status === 'running') {
-      findThread(run);
-      if (!this.registry.hasOwner(run)) {
-        run.status = 'interrupted';
-        run.error = `Lost contact with the local CLI. ${interrupted[run.target]}`;
-      }
-    }
     return run;
+  }
+
+  private async load(runId: string): Promise<Run> {
+    const run = this.read(runId);
+    if (run.status !== 'running') return run;
+    findThread(run);
+    if (await this.registry.hasOwner(run)) return run;
+    if (!run.cli) {
+      run.status = 'interrupted';
+      run.error = `Lost contact with the local CLI. ${interrupted[run.target]}`;
+      return run;
+    }
+    if (await isRunning(run.cli)) {
+      run.warning =
+        'The MCP server that started this run has ended, but Codex still works. The result is saved when somebody asks for the status after it finishes.';
+      return run;
+    }
+    return this.recover(run);
+  }
+
+  /** Finishes a run whose server is gone. Only one server may do that. */
+  private async recover(run: Run): Promise<Run> {
+    const lock = join(run.directory, 'recovery.lock');
+    if (!acquire(lock)) return run;
+    try {
+      // Another server may have finished it before this one got the lock.
+      const current = this.read(run.runId);
+      if (current.status !== 'running') return current;
+      await this.finish(current);
+      return current;
+    } finally {
+      rmSync(lock, { force: true });
+    }
+  }
+
+  /** Ends a run, also one of another MCP server. Safe to repeat. */
+  async stop(runId: string, reason?: string): Promise<StopResult> {
+    let run = await this.status(runId);
+    if (run.status !== 'running') return run;
+    if (!run.cli)
+      throw new Error(
+        'Cannot identify the Codex process of this run, so nothing was stopped. It was started by an older version of this server or has just started',
+      );
+    requestStop(run.directory, reason);
+    // The cloud needs the CLI long enough to receive the interrupt.
+    await terminate(run.cli, run.target === 'cloud' ? 10_000 : 4000);
+    const deadline = Date.now() + 20_000;
+    while ((run = await this.status(runId)).status === 'running') {
+      if (Date.now() > deadline)
+        throw new Error(
+          'Codex was told to stop, but its result is not saved yet. Check status',
+        );
+      await sleep(100);
+    }
+    const leftovers = run.worktree ? await workingIn(run.worktree.path) : [];
+    return { ...run, ...(leftovers.length > 0 && { leftovers }) };
   }
 
   /** Returns when the run ends, or still `running` when the time is up. */
@@ -383,10 +637,10 @@ export class RunService {
       sleep(Math.max(0, Math.min(limit, deadline - Date.now())), undefined, {
         signal,
       });
-    let run = this.load(runId);
+    let run = await this.load(runId);
     while (run.status === 'running' && Date.now() < deadline) {
       await pause(500);
-      run = this.load(runId);
+      run = await this.load(runId);
     }
     const settling = this.settling.get(runId);
     if (!settling) return run;
@@ -397,7 +651,7 @@ export class RunService {
   async list(task?: string): Promise<{ runs: Run[] }> {
     await Promise.all(this.settling.values());
     const text = task?.toLowerCase();
-    const runs = this.history();
+    const runs = await this.history();
     return {
       runs: text
         ? runs.filter((run) => run.task?.toLowerCase().includes(text))
@@ -406,20 +660,24 @@ export class RunService {
   }
 
   /** Saved runs, newest first. */
-  private history(): Run[] {
+  private async history(): Promise<Run[]> {
     ensureDirectory(this.root);
     const runs: Run[] = [];
     for (const entry of readdirSync(this.root, { withFileTypes: true })) {
       if (!entry.isDirectory() || !runIdSchema.safeParse(entry.name).success)
         continue;
       if (existsSync(join(this.root, entry.name, 'run.json')))
-        runs.push(this.load(entry.name));
+        runs.push(await this.load(entry.name));
     }
     return runs.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   }
 
-  events(runId: string, offset = 0, limit = 50): ReturnType<typeof page> {
-    const run = this.load(runId);
+  async events(
+    runId: string,
+    offset = 0,
+    limit = 50,
+  ): Promise<ReturnType<typeof page>> {
+    const run = await this.load(runId);
     return page(run.directory, offset, limit, run.status === 'running');
   }
 
@@ -428,7 +686,7 @@ export class RunService {
     return {
       ...run,
       result:
-        run.status === 'completed'
+        run.status === 'completed' || run.status === 'needs_input'
           ? textFile(join(run.directory, 'result.md'))
           : null,
     };
@@ -437,15 +695,31 @@ export class RunService {
   async close(): Promise<void> {
     this.closing = true;
     await Promise.all(
-      [...this.active.values()].map(async (child): Promise<void> => {
+      [...this.active].map(async ([runId, child]): Promise<void> => {
+        const run = this.read(runId);
         const done = new Promise<void>((resolve) =>
           child.once('close', () => resolve()),
         );
-        child.kill('SIGTERM');
-        const force = setTimeout(() => child.kill('SIGKILL'), 1500);
-        await done;
-        clearTimeout(force);
+        if (child.exitCode === null && child.signalCode === null) {
+          if (run.target === 'local' && run.cli)
+            await terminate(run.cli, 1000).catch(() => child.kill('SIGKILL'));
+          else {
+            child.kill('SIGTERM');
+            setTimeout(() => child.kill('SIGKILL'), 1500).unref();
+          }
+          await done;
+        }
       }),
     );
+    await Promise.all(this.settling.values());
+  }
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
   }
 }

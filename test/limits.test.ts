@@ -36,9 +36,16 @@ test('keeps the slot of a crashed process only while its Codex runs', async () =
   const run = await call('start', { prompt: 'wait' }, other.client);
   await waitFor(run.runId, { threadId: expect.any(String) });
   process.kill(other.pid, 'SIGKILL');
-  await waitFor(run.runId, { status: 'interrupted' });
+  // Codex outlived its server and still uses the quota.
+  await waitFor(run.runId, {
+    status: 'running',
+    warning: expect.stringContaining('still works'),
+  });
   expect(await failure('start', { prompt: 'echo' })).toContain('limit is 1');
   letFinish(run);
+  expect(await call('wait', { runId: run.runId })).toMatchObject({
+    status: 'completed',
+  });
   await vi.waitFor(() => call('start', { prompt: 'echo' }), { timeout: 5000 });
 });
 
@@ -68,4 +75,34 @@ test('applies the default limit, turns it off with 0 and rejects typos', async (
   expect(await failure('start', { prompt: 'wait' }, typo.client)).toContain(
     'CODEX_MAX_RUNS must be',
   );
+});
+
+test('stops a run at its time limit and says why', async () => {
+  const hang = { prompt: 'script [{"hang":true}]', target: 'local' };
+  const own = await call('start', { ...hang, maxMinutes: 0.02 });
+  expect(await call('wait', { runId: own.runId })).toMatchObject({
+    status: 'stopped',
+    stop: { reason: 'Time limit of 0.02 min reached' },
+  });
+
+  await restart({ CODEX_MAX_MINUTES: '0.02' });
+  expect(await failure('start', { ...hang, maxMinutes: 1 })).toContain(
+    'cannot exceed the server limit of 0.02',
+  );
+  const { runId } = await call('start', hang);
+  expect(await call('wait', { runId })).toMatchObject({ status: 'stopped' });
+  // The CLI does not confirm that the cloud stopped as well.
+  const cloud = await call('start', { prompt: hang.prompt });
+  expect(await call('wait', { runId: cloud.runId })).toMatchObject({
+    status: 'stopped',
+    warning: expect.stringContaining('does not confirm'),
+  });
+  expect(await runCount()).toBe(3);
+
+  await restart({ CODEX_MAX_MINUTES: '0' });
+  expect(await call('start', { prompt: 'echo' })).not.toHaveProperty(
+    'maxMinutes',
+  );
+  await restart({});
+  expect((await call('start', { prompt: 'echo' })).maxMinutes).toBe(120);
 });

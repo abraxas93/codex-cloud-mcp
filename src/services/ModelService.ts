@@ -32,6 +32,13 @@ const threadSchema = z.object({
   }),
 });
 
+const configSchema = z.object({
+  config: z.object({
+    model: z.string().nullish(),
+    model_reasoning_effort: z.string().nullish(),
+  }),
+});
+
 export interface ThreadSettings {
   model?: string;
   effort?: string;
@@ -78,6 +85,19 @@ export class ModelService {
       throw new Error('Codex app-server returned an unknown thread format');
     const { model, reasoningEffort } = parsed.data.thread;
     return { model: model ?? undefined, effort: reasoningEffort ?? undefined };
+  }
+
+  /** The defaults of config.toml, for runs that do not load that file. */
+  async configured(): Promise<ThreadSettings> {
+    const result = await askAppServer('configuration', 'config/read', {});
+    const parsed = configSchema.safeParse(result);
+    if (!parsed.success)
+      throw new Error('Codex app-server returned an unknown config format');
+    const { model, model_reasoning_effort } = parsed.data.config;
+    return {
+      model: model ?? undefined,
+      effort: model_reasoning_effort ?? undefined,
+    };
   }
 
   async supports(id: string, effort: string): Promise<boolean> {

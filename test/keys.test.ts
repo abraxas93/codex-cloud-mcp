@@ -1,7 +1,15 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
-import { call, client, connect, failure, root } from './client.js';
+import {
+  call,
+  client,
+  connect,
+  failure,
+  git,
+  makeRepository,
+  root,
+} from './client.js';
 import { peer, restart, runCount } from './peers.js';
 
 test('labels runs, inherits the label on resume and finds runs by it', async () => {
@@ -73,4 +81,26 @@ test('frees the key when Codex could not be launched', async () => {
   expect(await failure('start', request)).toContain('CODEX_BIN');
   await restart({});
   expect(await call('start', request)).not.toHaveProperty('reused');
+});
+
+test('a repeated write request keeps one branch, a refused one leaves nothing', async () => {
+  const cwd = join(root, 'repo');
+  makeRepository(cwd);
+  const write = {
+    prompt: 'script [{"write":"file.txt"},{"answer":"Done"}]',
+    ...{ target: 'local', sandbox: 'workspace-write', cwd },
+    ...{ requestKey: 'write', branch: 'codex/once' },
+  };
+  await failure('start', { ...write, base: 'missing' });
+  expect(await runCount()).toBe(0);
+  const [first, second] = await Promise.all([
+    call('start', write),
+    call('start', write),
+  ]);
+  expect(first!.runId).toBe(second!.runId);
+  expect(await call('wait', { runId: first!.runId })).toMatchObject({
+    status: 'completed',
+    outcome: { git: { branch: 'codex/once', files: [expect.anything()] } },
+  });
+  expect(git(cwd, 'branch', '--list', 'codex/*').split('\n')).toHaveLength(1);
 });

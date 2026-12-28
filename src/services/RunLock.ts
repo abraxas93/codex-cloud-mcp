@@ -14,8 +14,8 @@ const busy = 5; // SQLITE_BUSY
 export class RunLock {
   constructor(private readonly root: string) {}
 
-  /** `action` must be synchronous: the lock is released when it returns. */
-  async hold<T>(action: () => T): Promise<T> {
+  /** Keep `action` short: it blocks new runs of every MCP process. */
+  async hold<T>(action: () => Promise<T>): Promise<T> {
     const deadline = Date.now() + timeoutMs;
     ensureDirectory(this.root);
     const database = new DatabaseSync(join(this.root, 'lock.sqlite'), {
@@ -29,7 +29,7 @@ export class RunLock {
           );
         await sleep(20);
       }
-      return action();
+      return await action();
     } finally {
       // Closing also releases the lock. Nothing is ever written.
       database.close();

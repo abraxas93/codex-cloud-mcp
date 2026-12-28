@@ -14,6 +14,7 @@ test('serves real stdio, stores separate CLI streams and resumes after restart',
     'resume',
     'start',
     'status',
+    'stop',
     'wait',
   ]);
   const prompt = 'Реализуй модуль авторизации\n$(echo hello) "слово"';
