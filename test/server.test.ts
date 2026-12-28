@@ -189,6 +189,7 @@ test('rejects unsafe inputs and detects a missing answer', async () => {
 test('lists saved environments whose IDs start accepts', async () => {
   const { environments } = await call('environments');
   expect(environments).toEqual([
+    { id: 'asenvcfg_new', name: 'New', scope: 'user' },
     { id: 'asenvcfg_personal', name: 'Personal', scope: 'user' },
     { id: 'ws~asenvcfg_team', name: 'Team', scope: 'workspace' },
   ]);
@@ -224,7 +225,7 @@ test(
       expect(text).toContain(message);
       expect(text).not.toMatch(/secret|private detail/);
     }
-    expect((await call('environments')).environments).toHaveLength(2);
+    expect((await call('environments')).environments).toHaveLength(3);
   },
 );
 

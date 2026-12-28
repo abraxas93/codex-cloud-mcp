@@ -24,7 +24,6 @@ const pageSchema = z.object({
       name: z.string(),
       status: z.string(),
       latestReadyVersionId: z.string().nullish(),
-      versionRevision: z.number().nullish(),
     }),
   ),
   nextCursor: z.string().nullish(),
@@ -70,11 +69,11 @@ async function* entries(
   } while (cursor);
 }
 
-// The same filter as the CLI picker: hides the built-in default environment,
-// unfinished setups and archived entries.
+// Hides the built-in default environment and entries that are archived or have
+// no ready version. The CLI picker also hides `versionRevision` 1. Those entries
+// can have a ready version, so list them too.
 function isSelectable(entry: Page['data'][number]): boolean {
   return (
-    (entry.versionRevision ?? 0) > 1 &&
     Boolean(entry.latestReadyVersionId) &&
     ['ready', 'pending', 'failed'].includes(entry.status) &&
     entry.id !== '' &&
