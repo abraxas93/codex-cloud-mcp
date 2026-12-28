@@ -4,10 +4,11 @@ import type { IContainer } from '../container/index.js';
 import { runIdSchema } from '../services/RunFiles.js';
 
 const prompt = z.string().regex(/\S/);
+// Workspace environment IDs look like `ws~asenvcfg_...`.
 const id = z
   .string()
   .trim()
-  .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$/);
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_~-]{0,255}$/);
 const run = z.strictObject({ runId: runIdSchema });
 const readOnly = { readOnlyHint: true, openWorldHint: false };
 const submit = {
@@ -18,7 +19,7 @@ const submit = {
 
 export function registerTools(
   server: McpServer,
-  { cloud, errorService }: IContainer,
+  { cloud, environments, errorService }: IContainer,
 ): void {
   async function call(
     operation: string,
@@ -42,7 +43,9 @@ export function registerTools(
         'Start a Codex Cloud conversation. May consume quota. Poll status with the returned local runId.',
       inputSchema: z.strictObject({
         prompt,
-        env: id.describe('Saved Codex Cloud environment ID').optional(),
+        env: id
+          .describe('Saved Codex Cloud environment ID from `environments`')
+          .optional(),
       }),
       annotations: submit,
     },
@@ -58,6 +61,16 @@ export function registerTools(
       annotations: submit,
     },
     (params) => call('resume', () => cloud.start(params)),
+  );
+
+  server.registerTool(
+    'environments',
+    {
+      description:
+        'List saved Codex Cloud environments. Pass an id as env to start.',
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    () => call('environments', () => environments.list()),
   );
 
   server.registerTool(
