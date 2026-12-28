@@ -23,6 +23,20 @@ const sandbox = z
   .describe(
     'Local only. read-only (default) blocks edits. workspace-write lets Codex edit files in cwd, which must be in a Git repository',
   );
+const task = z
+  .string()
+  .trim()
+  .regex(/^[^\r\n]{1,200}$/)
+  .describe(
+    'Which thread or task asks for this run, such as an ID and a title. Shown by status and list',
+  );
+const requestKey = z
+  .string()
+  .trim()
+  .regex(/^[^\r\n]{1,200}$/)
+  .describe(
+    'Unique key of this request. A repeated call with the same key and parameters returns the first run with reused: true, in any state. Other parameters are an error',
+  );
 const run = z.strictObject({ runId: runIdSchema });
 const readOnly = { readOnlyHint: true, openWorldHint: false };
 const submit = {
@@ -75,6 +89,8 @@ export function registerTools(
         model: model.optional(),
         effort: effort.optional(),
         sandbox: sandbox.optional(),
+        task: task.optional(),
+        requestKey: requestKey.optional(),
       }),
       annotations: submit,
     },
@@ -108,6 +124,8 @@ export function registerTools(
           .describe('Reasoning effort. Default: the effort of the thread')
           .optional(),
         sandbox: sandbox.optional(),
+        task: task.optional(),
+        requestKey: requestKey.optional(),
       }),
       annotations: submit,
     },
@@ -138,9 +156,14 @@ export function registerTools(
     'list',
     {
       description: 'List saved cloud and local runs, newest first.',
+      inputSchema: z.strictObject({
+        task: task
+          .describe('Only runs whose task contains this text, in any case')
+          .optional(),
+      }),
       annotations: readOnly,
     },
-    () => call('list', () => runs.list()),
+    ({ task }) => call('list', () => runs.list(task)),
   );
 
   server.registerTool(
@@ -152,6 +175,28 @@ export function registerTools(
       annotations: readOnly,
     },
     ({ runId }) => call('status', () => runs.status(runId)),
+  );
+
+  server.registerTool(
+    'wait',
+    {
+      description:
+        'Wait until a run ends and return its status, instead of polling status. If the time is up first, the answer still says running: call wait again. Waiting never affects the run.',
+      inputSchema: run.extend({
+        timeoutSeconds: z
+          .number()
+          .int()
+          .min(1)
+          .max(600)
+          .describe(
+            'Default: 45. Keep it below the tool call limit of your MCP client, often 60 seconds',
+          )
+          .optional(),
+      }),
+      annotations: readOnly,
+    },
+    ({ runId, timeoutSeconds = 45 }, { mcpReq }) =>
+      call('wait', () => runs.wait(runId, timeoutSeconds, mcpReq.signal)),
   );
 
   server.registerTool(

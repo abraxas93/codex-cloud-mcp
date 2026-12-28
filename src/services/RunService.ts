@@ -5,15 +5,17 @@ import {
   closeSync,
   existsSync,
   lstatSync,
-  mkdirSync,
   openSync,
   readdirSync,
   statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { Logger } from '../logger.js';
 import type { ModelService, ThreadSettings } from './ModelService.js';
+import { RunLimits } from './RunLimits.js';
+import { identify, RunRegistry, type RequestId } from './RunRegistry.js';
 import {
   diagnostic,
   ensureDirectory,
@@ -36,7 +38,12 @@ export interface StartRequest {
   model?: string;
   effort?: string;
   sandbox?: Sandbox;
+  task?: string;
+  requestKey?: string;
 }
+
+/** `reused` marks the run of an earlier call with the same requestKey. */
+export type Submitted = Run & { reused?: true };
 
 export interface ResumeRequest extends Omit<StartRequest, 'env'> {
   threadId: string;
@@ -44,7 +51,14 @@ export interface ResumeRequest extends Omit<StartRequest, 'env'> {
 
 type Options = Pick<
   Run,
-  'target' | 'threadId' | 'env' | 'cwd' | 'model' | 'effort' | 'sandbox'
+  | 'target'
+  | 'threadId'
+  | 'env'
+  | 'cwd'
+  | 'model'
+  | 'effort'
+  | 'sandbox'
+  | 'task'
 >;
 
 function cliArguments(directory: string, options: Options): string[] {
@@ -115,27 +129,46 @@ export class RunService {
   private readonly active = new Map<string, ChildProcess>();
   // Runs that ended, but whose model is still being looked up.
   private readonly settling = new Map<string, Promise<void>>();
+  private readonly registry: RunRegistry;
   private closing = false;
 
   constructor(
     private readonly logger: Logger,
     private readonly models: ModelService,
-  ) {}
+    private readonly limits: RunLimits = new RunLimits(),
+  ) {
+    this.registry = new RunRegistry(this.root, limits);
+  }
 
-  async start({ prompt, ...request }: StartRequest): Promise<Run> {
+  async start({
+    prompt,
+    requestKey,
+    ...request
+  }: StartRequest): Promise<Submitted> {
     const target = request.target ?? 'cloud';
     if (target === 'cloud' && request.sandbox)
       throw new Error('sandbox applies only to target "local"');
     if (target === 'local' && request.env)
       throw new Error('env applies only to target "cloud"');
     const cwd = request.cwd ?? defaultCwd();
+    const id = identify(requestKey, { prompt, ...request, target, cwd });
+    const existing = this.registry.find(id);
+    if (existing) return this.reuse(existing);
     checkDirectory(cwd);
+    this.limits.checkModel(request.model);
     if (request.model) await this.models.check(request.model, request.effort);
-    return this.run(prompt, { ...request, target, cwd });
+    return this.run(prompt, { ...request, target, cwd }, id);
   }
 
   /** Continues where the thread lives. The history knows that for own runs. */
-  async resume({ prompt, ...request }: ResumeRequest): Promise<Run> {
+  async resume({
+    prompt,
+    requestKey,
+    ...request
+  }: ResumeRequest): Promise<Submitted> {
+    const id = identify(requestKey, { prompt, ...request });
+    const existing = this.registry.find(id);
+    if (existing) return this.reuse(existing);
     const history = this.history().filter(
       (run) => run.threadId === request.threadId,
     );
@@ -143,29 +176,26 @@ export class RunService {
     if (known && request.target && request.target !== known.target)
       throw new Error(`This thread belongs to target "${known.target}"`);
     const target = request.target ?? known?.target ?? 'cloud';
+    const task = request.task ?? known?.task;
     if (target === 'cloud' && (request.model || request.cwd || request.sandbox))
       throw new Error(
         'A cloud thread keeps its model and environment. resume accepts model, cwd and sandbox only for local threads',
       );
-    if (target === 'cloud')
+    if (target === 'cloud') {
       // The cloud keeps both settings itself. Record them without sending them.
-      return this.run(
-        prompt,
-        { ...request, target },
-        {
-          model: history.find((run) => run.model)?.model,
-          effort: history.find((run) => run.effort)?.effort,
-        },
-      );
+      const inherited = {
+        model: history.find((run) => run.model)?.model,
+        effort: history.find((run) => run.effort)?.effort,
+      };
+      this.limits.checkModel(inherited.model);
+      return this.run(prompt, { ...request, target, task }, id, inherited);
+    }
     const cwd = request.cwd ?? known?.cwd;
     if (cwd) checkDirectory(cwd);
     if (request.model) await this.models.check(request.model, request.effort);
-    return this.run(prompt, {
-      ...request,
-      ...(await this.localSettings(request, known)),
-      target,
-      cwd,
-    });
+    const settings = await this.localSettings(request, known);
+    this.limits.checkModel(settings.model);
+    return this.run(prompt, { ...request, ...settings, target, cwd, task }, id);
   }
 
   /**
@@ -200,20 +230,23 @@ export class RunService {
     return { model, effort: keeps ? saved.effort : undefined };
   }
 
+  private async reuse(runId: string): Promise<Submitted> {
+    return { ...(await this.status(runId)), reused: true };
+  }
+
   /** `inherited` settings are only recorded, not passed to the CLI. */
   private async run(
     prompt: string,
     options: Options,
+    id: RequestId | undefined,
     inherited: ThreadSettings = {},
-  ): Promise<Run> {
-    if (this.closing) throw new Error('Server is shutting down');
+  ): Promise<Submitted> {
     if (options.target === 'local') options.sandbox ??= 'read-only';
-    ensureDirectory(this.root);
     const runId = randomUUID();
     const directory = join(this.root, runId);
-    mkdirSync(directory, { mode: 0o700 });
     const run: Run = {
       ...options,
+      ...id,
       model: options.model ?? inherited.model,
       effort: options.effort ?? inherited.effort,
       runId,
@@ -222,7 +255,12 @@ export class RunService {
       startedAt: new Date().toISOString(),
       status: 'running',
     };
-    save(run);
+    // Nothing between this check and the launch lets a shutdown in.
+    const existing = await this.registry.lock.hold(() => {
+      if (this.closing) throw new Error('Server is shutting down');
+      return this.registry.reserve(run, id);
+    });
+    if (existing) return this.reuse(existing);
     let child: ChildProcess;
     try {
       child = launch(directory, options);
@@ -230,6 +268,10 @@ export class RunService {
       await once(child, 'spawn');
     } catch (error) {
       this.active.delete(runId);
+      this.registry.release(runId);
+      // Codex never saw the request, so the same key may try again.
+      delete run.requestKey;
+      delete run.requestHash;
       run.status = 'failed';
       run.error = String(error);
       run.finishedAt = new Date().toISOString();
@@ -240,11 +282,14 @@ export class RunService {
       );
     }
 
+    run.codexPid = child.pid;
+    save(run);
     child.on('error', (error) => {
       run.error = error.message;
     });
     child.once('close', (code, signal) => {
       this.active.delete(runId);
+      this.registry.release(runId);
       run.exitCode = code;
       run.finishedAt = new Date().toISOString();
       run.status = this.closing ? 'interrupted' : 'failed';
@@ -319,11 +364,7 @@ export class RunService {
     run.target ??= 'cloud';
     if (run.status === 'running') {
       findThread(run);
-      // Signal 0 only checks whether another MCP process still owns this run.
-      if (
-        !this.active.has(runId) &&
-        (run.ownerPid === process.pid || !isAlive(run.ownerPid))
-      ) {
+      if (!this.registry.hasOwner(run)) {
         run.status = 'interrupted';
         run.error = `Lost contact with the local CLI. ${interrupted[run.target]}`;
       }
@@ -331,9 +372,37 @@ export class RunService {
     return run;
   }
 
-  async list(): Promise<{ runs: Run[] }> {
+  /** Returns when the run ends, or still `running` when the time is up. */
+  async wait(
+    runId: string,
+    seconds: number,
+    signal?: AbortSignal,
+  ): Promise<Run> {
+    const deadline = Date.now() + seconds * 1000;
+    const pause = (limit: number): Promise<void> =>
+      sleep(Math.max(0, Math.min(limit, deadline - Date.now())), undefined, {
+        signal,
+      });
+    let run = this.load(runId);
+    while (run.status === 'running' && Date.now() < deadline) {
+      await pause(500);
+      run = this.load(runId);
+    }
+    const settling = this.settling.get(runId);
+    if (!settling) return run;
+    await Promise.race([settling, pause(Infinity)]);
+    return this.load(runId);
+  }
+
+  async list(task?: string): Promise<{ runs: Run[] }> {
     await Promise.all(this.settling.values());
-    return { runs: this.history() };
+    const text = task?.toLowerCase();
+    const runs = this.history();
+    return {
+      runs: text
+        ? runs.filter((run) => run.task?.toLowerCase().includes(text))
+        : runs,
+    };
   }
 
   /** Saved runs, newest first. */
@@ -378,14 +447,5 @@ export class RunService {
         clearTimeout(force);
       }),
     );
-  }
-}
-
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
   }
 }

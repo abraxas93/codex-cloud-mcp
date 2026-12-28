@@ -38,6 +38,12 @@ export interface Run {
   error?: string;
   warning?: string;
   ownerPid: number;
+  /** Process ID of the Codex CLI. */
+  codexPid?: number;
+  /** Which thread or task asked for the run. */
+  task?: string;
+  requestKey?: string;
+  requestHash?: string;
 }
 
 export function save(run: Run): void {

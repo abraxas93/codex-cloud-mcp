@@ -38,6 +38,9 @@ export interface ThreadSettings {
 }
 
 export class ModelService {
+  /** `allowed` hides the other models. */
+  constructor(private readonly allowed?: string[]) {}
+
   /** Models that the Codex model picker shows for the current login. */
   async list(): Promise<{ models: CodexModel[] }> {
     const result = await askAppServer('models', 'model/list', { limit: 1000 });
@@ -46,7 +49,10 @@ export class ModelService {
       throw new Error('Codex app-server returned an unknown model format');
     return {
       models: parsed.data.data
-        .filter((entry) => !entry.hidden)
+        .filter(
+          (entry) =>
+            !entry.hidden && (this.allowed?.includes(entry.model) ?? true),
+        )
         .map((entry) => ({
           id: entry.model,
           name: entry.displayName,
