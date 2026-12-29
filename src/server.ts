@@ -13,7 +13,7 @@ export function createServer(container: IContainer): McpServer {
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
       instructions:
-        'start runs Codex in Codex Cloud by default, or on this computer with target "local". Track either kind by runId and continue it by threadId with resume. Find model IDs with models and cloud environment IDs with environments.',
+        'start runs Codex in Codex Cloud by default, or on this computer with target "local". With sandbox "workspace-write" a local run edits its own Git worktree and branch. Track either kind by runId, end it with stop and continue it by threadId with resume. Find model IDs with models and cloud environment IDs with environments.',
     },
   );
 

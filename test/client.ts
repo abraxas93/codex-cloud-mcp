@@ -1,6 +1,13 @@
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, expect, vi } from 'vitest';
@@ -57,7 +64,7 @@ export async function waitFor(runId: unknown, expected: object): Promise<void> {
     async () => {
       expect(await call('status', { runId })).toMatchObject(expected);
     },
-    { timeout: 3000 },
+    { timeout: 10_000 },
   );
 }
 
@@ -69,4 +76,20 @@ export async function failure(
   const res = await client.callTool({ name, arguments: args });
   expect(res.isError).toBe(true);
   return JSON.stringify(res.content);
+}
+
+export function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trimEnd();
+}
+
+/** A repository with one commit, `file.txt` and `sub/inner.txt`. */
+export function makeRepository(path: string): void {
+  mkdirSync(join(path, 'sub'), { recursive: true });
+  git(path, 'init', '--quiet', '--initial-branch=main');
+  git(path, 'config', 'user.name', 'Test');
+  git(path, 'config', 'user.email', 'test@example.com');
+  writeFileSync(join(path, 'file.txt'), 'old\n');
+  writeFileSync(join(path, 'sub', 'inner.txt'), 'old\n');
+  git(path, 'add', '--all');
+  git(path, 'commit', '--quiet', '--message', 'First');
 }
