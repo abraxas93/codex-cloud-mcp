@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
-import type { TestResult } from './Outcome.js';
+import type { TestResult, TestSummary } from './Outcome.js';
 import type { ProcessId } from './Processes.js';
 import type { GitOutcome, Worktree } from './Worktree.js';
 
@@ -42,6 +42,8 @@ export interface Outcome {
   /** From Git. Only for runs with their own worktree. */
   git?: GitOutcome;
   tests: TestResult[];
+  /** Missing on older runs. An empty tests array alone proves nothing. */
+  testSummary?: TestSummary;
 }
 
 export interface Run {

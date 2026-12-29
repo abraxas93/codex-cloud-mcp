@@ -341,3 +341,88 @@ test('interrupts a cloud run and says that the cloud does not confirm it', async
     warning: expect.stringContaining('does not confirm'),
   });
 });
+
+test('uses the exit code of the Python test after an edit in the same shell', async () => {
+  const { runId } = await write(
+    script(
+      command(
+        `/bin/bash -lc "python3 - <<'PY'\nprint('edit')\nPY\npython3 test_calc.py"`,
+        0,
+      ),
+      { answer: 'Fixed add. TEST: passed python3 test_calc.py' },
+    ),
+  );
+  await waitFor(runId, {
+    status: 'completed',
+    outcome: {
+      testSummary: 'detected',
+      tests: [
+        {
+          command: 'python3 test_calc.py',
+          evidence: 'exit_code',
+          status: 'passed',
+          exitCode: 0,
+        },
+      ],
+    },
+  });
+});
+
+test('finds inline reports and a question before the end of the answer', async () => {
+  const { runId } = await write(
+    script(command('python3 test_calc.py', 1), {
+      answer:
+        'Done. TEST: passed python3 test_calc.py\nAlso ran checks. TEST: passed `custom verify`\nBlocked. QUESTION: Which database?\nWaiting.',
+    }),
+  );
+  await waitFor(runId, {
+    status: 'needs_input',
+    question: 'Which database?',
+    outcome: {
+      testSummary: 'detected',
+      tests: [
+        {
+          command: 'python3 test_calc.py',
+          evidence: 'exit_code',
+          status: 'failed',
+          exitCode: 1,
+        },
+        { command: 'custom verify', evidence: 'claimed', status: 'passed' },
+      ],
+    },
+  });
+});
+
+test('ignores quoted examples and leaves missing test evidence unknown', async () => {
+  const { runId } = await write(
+    script({
+      answer: [
+        'Use `TEST: passed npm test` or `Done. QUESTION: Which DB?`.',
+        'The QUESTION: label is optional.',
+        '> QUESTION: Really?',
+        '```text',
+        'TEST: passed npm test',
+        'QUESTION: Which file?',
+        '```',
+      ].join('\n'),
+    }),
+  );
+  await waitFor(runId, {
+    status: 'completed',
+    outcome: { tests: [], testSummary: 'unknown' },
+  });
+});
+
+test('distinguishes an explicit no-test claim and prefers detected commands', async () => {
+  const answer = 'No changes.\nTEST: not run';
+  const empty = await write(script({ answer }));
+  await waitFor(empty.runId, {
+    status: 'completed',
+    outcome: { tests: [], testSummary: 'claimed_not_run' },
+  });
+  const ran = await write(script(command('npm test', 0), { answer }));
+  await waitFor(ran.runId, {
+    status: 'completed',
+    outcome: { testSummary: 'detected', tests: [{ command: 'npm test' }] },
+  });
+});

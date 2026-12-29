@@ -16,7 +16,10 @@ export interface TestResult {
   exitCode?: number;
 }
 
+export type TestSummary = 'detected' | 'claimed_not_run' | 'unknown';
+
 export interface Report {
+  testSummary: TestSummary;
   /** How the turn ended, if the CLI reported it. */
   turn?: 'completed' | 'failed';
   error?: string;
@@ -30,10 +33,11 @@ export interface Report {
 export const writeInstructions = `You work in a separate Git worktree that was made for this task. You can write only here and in $TMPDIR. The .git directory is read-only and commands have no network access.
 Do not commit, switch branches or push. Your changes are committed for you when you finish.
 In your final message, add one line per check that you ran, exactly in this form: "TEST: passed <command>" or "TEST: failed <command>".
+If you ran no checks, write "TEST: not run". Keep these report lines separate even when the user asks for a one-sentence summary.
 If you cannot finish without an answer from the user, end your final message with one line: "QUESTION: <your question>".`;
 
 export async function readReport(directory: string): Promise<Report> {
-  const report: Report = { tests: [], answered: false };
+  const report: Report = { tests: [], testSummary: 'unknown', answered: false };
   const tests = new Map<string, TestResult>();
   let message: string | undefined;
   const lines = createInterface({
@@ -75,11 +79,18 @@ export async function readReport(directory: string): Promise<Report> {
     } catch {
       // Too large to return. The claims in it are lost, not the file.
     }
-    report.question =
-      /(?:^|\n)QUESTION: *(\S[^\n]*)\s*$/.exec(final)?.[1] ?? report.question;
-    for (const [, status, claimed] of final.matchAll(
-      /^[-* ]*TEST: *(passed|failed) +(\S.*)$/gm,
-    )) {
+    for (const { label, value } of markers(final)) {
+      if (label === 'QUESTION') {
+        report.question = value;
+        continue;
+      }
+      if (value === 'not run') {
+        report.testSummary = 'claimed_not_run';
+        continue;
+      }
+      const match = /^(passed|failed)\s+(.+)$/.exec(value);
+      if (!match) continue;
+      const [, status, claimed] = match;
       const command = claimed!.trim().replace(/^`(.*)`$/, '$1');
       const proven = tests.get(command);
       if (!proven || proven.evidence === 'none')
@@ -91,8 +102,43 @@ export async function readReport(directory: string): Promise<Report> {
         });
     }
   }
+  if (tests.size) report.testSummary = 'detected';
   report.tests = [...tests.values()].slice(-100);
   return report;
+}
+
+/** Accept report lines and sentence suffixes, skipping Markdown examples. */
+function* markers(final: string): Generator<{ label: string; value: string }> {
+  let fence: string | undefined;
+  for (const raw of final.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (fence) {
+      if (
+        line.startsWith(fence) &&
+        !line.slice(fence.length).replaceAll(fence[0]!, '')
+      )
+        fence = undefined;
+      continue;
+    }
+    fence = /^(`{3,}|~{3,})/.exec(line)?.[0];
+    if (fence || line.startsWith('>')) continue;
+
+    // Consume inline code before looking for markers inside it. Slice the
+    // original text so a quoted command or filename keeps its formatting.
+    const token =
+      /`[^`]*`|(?:^[-* ]*|[.!?;,—]\s+)(?:\*\*)?(TEST|QUESTION):(?:\*\*)?/g;
+    let label: string | undefined;
+    let start = 0;
+    for (const match of line.matchAll(token)) {
+      if (!match[1]) continue;
+      const value = line.slice(start, match.index).trim();
+      if (label && value) yield { label, value };
+      label = match[1];
+      start = match.index + match[0].length;
+    }
+    const value = line.slice(start).trim();
+    if (label && value) yield { label, value };
+  }
 }
 
 const runners = [
@@ -101,6 +147,8 @@ const runners = [
   /^(cargo|go|dotnet|swift|deno|mix|gradle|mvn|make|just|bazel|\.\/gradlew)( \S+)*? (test|check|verify)(?![\w./])/,
   /^node( \S+)*? --test(?![\w-])/,
   /^python3? -m (pytest|unittest)(?!\S)/,
+  // Only the script argument counts, never a later argument of another program.
+  /^python(?:3(?:\.\d+)?)?\s+(?:-[Bu]\s+)*(?:[^\s]+\/)?(?:test(?:_[\w.-]+)?|[\w.-]+_test)\.py(?!\S)/,
 ];
 const prefix =
   /^((\w+=\S*|time|npx|bunx|uvx|(pnpm|yarn|bundle|npm) exec( --)?|(uv|poetry) run) +)+/;

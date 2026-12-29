@@ -223,7 +223,7 @@ export function registerTools(
     'status',
     {
       description:
-        'Check a run and get its threadId once available. status is running, completed, needs_input (Codex ended with the question in `question`; answer with resume), failed, stopped or interrupted (the server lost the run). A finished run has `outcome`: tests, and for workspace-write the branch, commit and files from Git. Trust a test only if its evidence is exit_code. A finished local run names its model and effort when known. A cloud run names them only if they were passed to start or resume. If `warning` is present, read the result before you rely on completed. No `warning` does not prove that the cloud environment was available.',
+        'Check a run and get its threadId once available. status is running, completed, needs_input (Codex ended with the question in `question`; answer with resume), failed, stopped or interrupted (the server lost the run). A finished run has `outcome`: tests, and for workspace-write the branch, commit and files from Git. Trust a test only if its evidence is exit_code. testSummary is detected, claimed_not_run (Codex says it ran no checks), or unknown. Empty tests alone prove nothing. A finished local run names its model and effort when known. A cloud run names them only if they were passed to start or resume. If `warning` is present, read the result before you rely on completed. No `warning` does not prove that the cloud environment was available.',
       inputSchema: run,
       annotations: readOnly,
     },
