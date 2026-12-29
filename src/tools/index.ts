@@ -98,7 +98,7 @@ export function registerTools(
           .optional(),
         env: id
           .describe(
-            'Cloud only. Saved Codex Cloud environment ID from `environments`',
+            'Cloud only. Saved Codex Cloud environment ID from `environments`. The server adds a note to the prompt that asks Codex to wait for the environment and locate the repository. The run returns it as addedToPrompt',
           )
           .optional(),
         cwd: z

@@ -87,6 +87,7 @@ type Options = Pick<
   | 'worktree'
   | 'task'
   | 'maxMinutes'
+  | 'addedToPrompt'
 >;
 
 /** `leftovers` are PIDs that still work in the worktree of a stopped run. */
@@ -211,6 +212,12 @@ function acquire(path: string): boolean {
   return false;
 }
 
+/**
+ * Codex starts a thread before its saved environment is ready, in the parent
+ * directory of the repositories. Some models give up or report no files.
+ */
+const environmentNote = `Note from codex-cloud-mcp: the cloud environment may still be starting. If it is reported as starting, pending or unavailable, wait and check again for up to two minutes before you give up. Repositories may be in subdirectories of the first working directory, so locate the one you need before you begin. If the environment is still not ready, stop and say so and do not guess the answer.`;
+
 const interrupted: Record<Target, string> = {
   cloud: 'Check Codex Cloud before retrying.',
   local:
@@ -263,7 +270,17 @@ export class RunService {
         Object.assign(request, await this.configuredSettings(request.effort));
       this.limits.checkModel(request.model);
     }
-    return this.run(prompt, { ...request, target, cwd }, id);
+    return this.run(
+      prompt,
+      {
+        ...request,
+        target,
+        cwd,
+        // Goes last, so the task still opens the thread in the Codex app.
+        addedToPrompt: request.env ? environmentNote : undefined,
+      },
+      id,
+    );
   }
 
   /** Continues where the thread lives. The history knows that for own runs. */
@@ -467,7 +484,13 @@ export class RunService {
       this.settling.set(runId, finished);
     });
     // The CLI may close stdin early on authentication or argument errors.
-    child.stdin?.on('error', () => {}).end(prompt);
+    child.stdin
+      ?.on('error', () => {})
+      .end(
+        options.addedToPrompt
+          ? `${prompt}\n\n${options.addedToPrompt}`
+          : prompt,
+      );
     // A short run can end below. The answer still describes the start.
     const started = { ...run };
     // Without its identity the run works, but it cannot be stopped.
