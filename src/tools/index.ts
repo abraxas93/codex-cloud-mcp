@@ -125,7 +125,7 @@ export function registerTools(
     'resume',
     {
       description:
-        'Send another prompt to a Codex thread after its previous turn finishes. Creates a new run. May consume quota. The thread keeps its model and effort.',
+        'Send another prompt to a Codex thread after its previous turn finishes. Creates a new run. May consume quota. The thread keeps its model and effort. If it was started here with env, the note about waiting for the environment is added again, see addedToPrompt.',
       inputSchema: z.strictObject({
         prompt,
         threadId: z.uuid(),

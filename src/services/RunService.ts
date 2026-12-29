@@ -320,7 +320,16 @@ export class RunService {
         effort: answered.find((run) => run.effort)?.effort,
       };
       this.limits.checkModel(inherited.model);
-      return this.run(prompt, { ...request, target, task }, id, inherited);
+      // Codex may have to start the environment again, for example after a stop.
+      const addedToPrompt = history.some((run) => run.env)
+        ? environmentNote
+        : undefined;
+      return this.run(
+        prompt,
+        { ...request, target, task, addedToPrompt },
+        id,
+        inherited,
+      );
     }
     const cwd = request.cwd ?? known?.cwd;
     if (cwd) checkDirectory(cwd);

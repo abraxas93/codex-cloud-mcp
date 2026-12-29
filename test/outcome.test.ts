@@ -52,3 +52,34 @@ test('an exit code proves a test only when it belongs to the test', () => {
   ] as const)
     expect(summary(command, code), command).toEqual(expected);
 });
+
+test('text that a command writes from a here-document is not a command', () => {
+  const passed = ['python3 test_calc.py: passed exit_code'];
+  for (const [command, expected] of [
+    // Seen with Codex: the edit and its test in one shell command.
+    [
+      `/bin/bash -lc "cat > calc.py <<'EOF'\ndef add(a, b):\n    return a + b\nEOF\npython3 test_calc.py"`,
+      passed,
+    ],
+    ["cat > a.md <<EOF\nDon't stop\nEOF\npython3 test_calc.py", passed],
+    ['cat <<-"E" > a\n\texit 1\n\tE\npython3 test_calc.py', passed],
+    ['cat <<A <<B\nexit\nA\nreturn\nB\npython3 test_calc.py', passed],
+    ['cat > a <<EOF && python3 test_calc.py\nexit 1\nEOF', passed],
+    ["cat > a.md <<'EOF'\nnpm test\nEOF", []],
+    // After the text, the usual rules apply.
+    [
+      'cat > a <<EOF\nx\nEOF\npython3 test_calc.py; echo done',
+      ['python3 test_calc.py: unknown none'],
+    ],
+    [
+      'cat > a <<EOF\nx\nEOF\nexit 0\npython3 test_calc.py',
+      ['python3 test_calc.py: unknown none'],
+    ],
+    // A shell runs the text, but its exit code proves nothing here.
+    ["bash <<'EOF'\nnpm test\nEOF", ['npm test: unknown none']],
+    // Not here-documents.
+    ['cat <<< exit\npython3 test_calc.py', passed],
+    ['echo $((1<<2))\npython3 test_calc.py', passed],
+  ] as const)
+    expect(summary(command, 0), command).toEqual(expected);
+});
