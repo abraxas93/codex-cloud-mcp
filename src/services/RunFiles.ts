@@ -55,6 +55,11 @@ export interface Run {
   cwd?: string;
   model?: string;
   effort?: string;
+  /**
+   * What the local thread used before `resume` was called with another model
+   * or effort. Counts again if the run fails.
+   */
+  previousSettings?: { model?: string; effort?: string };
   sandbox?: Sandbox;
   /** Text that the server sent after the caller's prompt. */
   addedToPrompt?: string;

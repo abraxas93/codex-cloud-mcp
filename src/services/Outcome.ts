@@ -84,14 +84,14 @@ export async function readReport(directory: string): Promise<Report> {
         report.question = value;
         continue;
       }
-      if (value === 'not run') {
+      if (/^not run[.!;,]?$/.test(value)) {
         report.testSummary = 'claimed_not_run';
         continue;
       }
       const match = /^(passed|failed)\s+(.+)$/.exec(value);
       if (!match) continue;
       const [, status, claimed] = match;
-      const command = claimed!.trim().replace(/^`(.*)`$/, '$1');
+      const command = commandIn(claimed!.trim(), tests);
       const proven = tests.get(command);
       if (!proven || proven.evidence === 'none')
         tests.set(command, {
@@ -105,6 +105,15 @@ export async function readReport(directory: string): Promise<Report> {
   if (tests.size) report.testSummary = 'detected';
   report.tests = [...tests.values()].slice(-100);
   return report;
+}
+
+/** The command in a claim, without the punctuation of the sentence. */
+function commandIn(claim: string, ran: Map<string, unknown>): string {
+  const quoted = /^`([^`]+)`(?=$|[\s.!;,])/.exec(claim);
+  if (quoted) return quoted[1]!;
+  if (ran.has(claim)) return claim;
+  // Keep a path at the end, as in `eslint .` or `go test ./...`.
+  return claim.replace(/(?<=[^\s./])[.!;,]$/, '');
 }
 
 /** Accept report lines and sentence suffixes, skipping Markdown examples. */
