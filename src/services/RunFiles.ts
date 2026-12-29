@@ -13,6 +13,9 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
+import type { TestResult } from './Outcome.js';
+import type { ProcessId } from './Processes.js';
+import type { GitOutcome, Worktree } from './Worktree.js';
 
 export const runIdSchema = z.uuid();
 
@@ -20,6 +23,26 @@ export const targets = ['cloud', 'local'] as const;
 export const sandboxes = ['read-only', 'workspace-write'] as const;
 export type Target = (typeof targets)[number];
 export type Sandbox = (typeof sandboxes)[number];
+
+/** `running` is the only status that can still change. */
+export type Status =
+  | 'running'
+  | 'completed'
+  | 'needs_input'
+  | 'failed'
+  | 'stopped'
+  | 'interrupted';
+
+export interface Stop {
+  requestedAt: string;
+  reason?: string;
+}
+
+export interface Outcome {
+  /** From Git. Only for runs with their own worktree. */
+  git?: GitOutcome;
+  tests: TestResult[];
+}
 
 export interface Run {
   runId: string;
@@ -35,11 +58,26 @@ export interface Run {
   addedToPrompt?: string;
   startedAt: string;
   finishedAt?: string;
-  status: 'running' | 'completed' | 'failed' | 'interrupted';
+  status: Status;
   exitCode?: number | null;
   error?: string;
   warning?: string;
+  /** What Codex asked before it ended its turn with `needs_input`. */
+  question?: string;
+  worktree?: Worktree;
+  outcome?: Outcome;
+  stop?: Stop;
+  /** The MCP server that started the run. */
   ownerPid: number;
+  ownerStartedAt?: string;
+  /** The Codex process. Missing in runs of versions before 3.3.0. */
+  cli?: ProcessId;
+  /** Which thread or task asked for the run. */
+  task?: string;
+  requestKey?: string;
+  requestHash?: string;
+  /** The server that started the run stops it after this time. */
+  maxMinutes?: number;
 }
 
 export function save(run: Run): void {
@@ -53,6 +91,27 @@ export function ensureDirectory(path: string): void {
   mkdirSync(path, { recursive: true, mode: 0o700 });
   if (!lstatSync(path).isDirectory())
     throw new Error('Unsafe directory: ' + path);
+}
+
+/** The first request wins. The server that owns the run reads it at the end. */
+export function requestStop(directory: string, reason?: string): void {
+  const stop: Stop = { requestedAt: new Date().toISOString(), reason };
+  try {
+    writeFileSync(join(directory, 'stop.json'), JSON.stringify(stop), {
+      flag: 'wx',
+      mode: 0o600,
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+}
+
+export function stopRequest(directory: string): Stop | undefined {
+  try {
+    return JSON.parse(textFile(join(directory, 'stop.json'))) as Stop;
+  } catch {
+    return undefined;
+  }
 }
 
 // Use a server-owned directory and fixed filenames. Never follow file symlinks.

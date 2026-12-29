@@ -33,12 +33,22 @@ const threadSchema = z.object({
   }),
 });
 
+const configSchema = z.object({
+  config: z.object({
+    model: z.string().nullish(),
+    model_reasoning_effort: z.string().nullish(),
+  }),
+});
+
 export interface ThreadSettings {
   model?: string;
   effort?: string;
 }
 
 export class ModelService {
+  /** `allowed` hides the other models. */
+  constructor(private readonly allowed?: string[]) {}
+
   /** Models that the Codex model picker shows for the current login. */
   async list(): Promise<{ models: CodexModel[] }> {
     const result = await askAppServer('models', 'model/list', { limit: 1000 });
@@ -47,7 +57,10 @@ export class ModelService {
       throw new Error('Codex app-server returned an unknown model format');
     return {
       models: parsed.data.data
-        .filter((entry) => !entry.hidden)
+        .filter(
+          (entry) =>
+            !entry.hidden && (this.allowed?.includes(entry.model) ?? true),
+        )
         .map((entry) => ({
           id: entry.model,
           name: entry.displayName,
@@ -78,6 +91,19 @@ export class ModelService {
       model: model ?? undefined,
       effort: reasoningEffort ?? undefined,
       updatedAt: updatedAt ?? undefined,
+    };
+  }
+
+  /** The defaults of config.toml, for runs that do not load that file. */
+  async configured(): Promise<ThreadSettings> {
+    const result = await askAppServer('configuration', 'config/read', {});
+    const parsed = configSchema.safeParse(result);
+    if (!parsed.success)
+      throw new Error('Codex app-server returned an unknown config format');
+    const { model, model_reasoning_effort } = parsed.data.config;
+    return {
+      model: model ?? undefined,
+      effort: model_reasoning_effort ?? undefined,
     };
   }
 

@@ -7,7 +7,16 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
-import { call, client, connect, failure, root, waitFor } from './client.js';
+import {
+  call,
+  client,
+  connect,
+  failure,
+  makeRepository,
+  root,
+  waitFor,
+} from './client.js';
+import { peer } from './peers.js';
 
 const localArgs = (sandbox: string, cwd: string): string[] => [
   'exec',
@@ -72,6 +81,8 @@ test('explains bad options without creating a run', async () => {
     [{ ...start, sandbox: 'read-only' }, 'only to target'],
     [{ ...local, env: 'env_1' }, 'only to target'],
     [{ ...local, cwd: 'relative' }, 'absolute'],
+    [{ ...local, branch: 'x' }, 'workspace-write'],
+    [{ ...local, sandbox: 'workspace-write' }, 'inside a Git repository'],
     [{ ...local, cwd: join(root, 'missing') }, 'not an existing directory'],
     [{ ...local, cwd: file }, 'not an existing directory'],
   ] as const) {
@@ -85,7 +96,7 @@ test('explains bad options without creating a run', async () => {
 
 test('runs locally read-only by default and resumes in the same place', async () => {
   const cwd = join(root, 'project');
-  mkdirSync(cwd);
+  makeRepository(cwd);
   const first = await commandOf('start', {
     prompt: 'echo',
     target: 'local',
@@ -113,10 +124,15 @@ test('runs locally read-only by default and resumes in the same place', async ()
     model: 'gpt-6.1-sol',
     sandbox: 'workspace-write',
   });
-  expect(next.args).toEqual([
-    ...localArgs('workspace-write', cwd),
-    ...['resume', '--json', '-o', 'OUTPUT', '--model', 'gpt-6.1-sol'],
-    ...['--effort', 'high', threadId, '-'],
+  // Writing moves the thread to a worktree of its own.
+  const { worktree } = next.run as { worktree: { path: string } };
+  expect(next.cwd).toBe(worktree.path);
+  expect(next.args.slice(0, 3)).toEqual([
+    ...['exec', '--sandbox', 'workspace-write'],
+  ]);
+  expect(next.args.slice(-12)).toEqual([
+    ...['--cd', worktree.path, 'resume', '--json', '-o', 'OUTPUT'],
+    ...['--model', 'gpt-6.1-sol', '--effort', 'high', threadId, '-'],
   ]);
   // Write access does not carry over to the next turn.
   const last = await commandOf('resume', { prompt: 'echo', threadId });
@@ -278,18 +294,44 @@ test('fills only missing settings from compatible local history', async () => {
   expect(changed.args).not.toContain('--effort');
 });
 
+test.each(['local', 'cloud'])(
+  'inherits settings after a %s turn ends with a question',
+  async (target) => {
+    const settings = { model: 'gpt-6-luna', effort: 'low' };
+    const { runId } = await call('start', {
+      target,
+      prompt: 'say QUESTION: Which file?',
+      ...settings,
+    });
+    const { status, threadId } = await call('wait', { runId });
+    expect(status).toBe('needs_input');
+    const next = await commandOf('resume', { prompt: 'echo', threadId });
+    expect(next.run).toMatchObject(settings);
+    if (target === 'local')
+      expect(usedModel(next.args)).toEqual([
+        '--model',
+        settings.model,
+        '--effort',
+        settings.effort,
+      ]);
+  },
+);
+
 test('a delayed lookup cannot copy a later turn from another MCP process', async () => {
+  const owner = await peer();
   const pause = join(root, 'pause-read');
   writeFileSync(pause, '');
-  const first = await call('start', { target: 'local', prompt: 'echo' });
-  await vi.waitFor(
-    () => expect(existsSync(join(root, 'read-started'))).toBe(true),
-    { timeout: 3000 },
+  const { runId } = await call(
+    'start',
+    { target: 'local', prompt: 'echo' },
+    owner.client,
   );
-  const owner = client;
-  await connect();
   try {
-    const { threadId, status } = await call('status', { runId: first.runId });
+    await vi.waitFor(
+      () => expect(existsSync(join(root, 'read-started'))).toBe(true),
+      { timeout: 10_000 },
+    );
+    const { threadId, status } = await call('status', { runId });
     expect(status).toBe('completed');
     const changed = { model: 'gpt-6-luna', effort: 'low' };
     const next = await commandOf('resume', {
@@ -298,18 +340,13 @@ test('a delayed lookup cannot copy a later turn from another MCP process', async
       ...changed,
     });
     expect(next.run).toMatchObject(changed);
-    rmSync(pause);
-    const answer = await owner.callTool({
-      name: 'status',
-      arguments: { runId: first.runId },
-    });
-    expect(answer.structuredContent).toMatchObject({ status: 'completed' });
-    expect(answer.structuredContent).not.toHaveProperty('model');
-    expect(answer.structuredContent).not.toHaveProperty('effort');
   } finally {
     rmSync(pause, { force: true });
-    await owner.close();
   }
+  const original = await call('status', { runId }, owner.client);
+  expect(original).toMatchObject({ status: 'completed' });
+  expect(original).not.toHaveProperty('model');
+  expect(original).not.toHaveProperty('effort');
 });
 
 test('skips a thread snapshot updated outside MCP after the run ended', async () => {
