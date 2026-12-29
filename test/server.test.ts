@@ -142,34 +142,26 @@ test('lists saved environments whose IDs start accepts', async () => {
   expect(env).toBe('ws~asenvcfg_team');
 });
 
-test(
-  'explains environment failures without leaking the login',
-  { timeout: 15_000 },
-  async () => {
-    const login = (result: object): string => JSON.stringify({ id: 2, result });
-    for (const [file, content, message] of [
-      ['login', login({ authMethod: null, authToken: null }), 'not signed in'],
-      [
-        'login',
-        login({ authMethod: 'apikey', authToken: 'secret' }),
-        'account',
-      ],
-      ['login', login({ authMethod: 'agentIdentity' }), 'agentIdentity'],
-      ['login', '{"id":2,"error":{"message":"secret"}}', 'rejected'],
-      ['rejected', '', 'HTTP 401'],
-      ['malformed', '', 'unknown environment format'],
-    ] as const) {
-      writeFileSync(join(root, file), content);
-      const failed = await client.callTool({ name: 'environments' });
-      rmSync(join(root, file));
-      const text = JSON.stringify(failed.content);
-      expect(failed.isError).toBe(true);
-      expect(text).toContain(message);
-      expect(text).not.toMatch(/secret|private detail/);
-    }
-    expect((await call('environments')).environments).toHaveLength(3);
-  },
-);
+test('explains environment failures without leaking the login', async () => {
+  const login = (result: object): string => JSON.stringify({ id: 2, result });
+  for (const [file, content, message] of [
+    ['login', login({ authMethod: null, authToken: null }), 'not signed in'],
+    ['login', login({ authMethod: 'apikey', authToken: 'secret' }), 'account'],
+    ['login', login({ authMethod: 'agentIdentity' }), 'agentIdentity'],
+    ['login', '{"id":2,"error":{"message":"secret"}}', 'rejected'],
+    ['rejected', '', 'HTTP 401'],
+    ['malformed', '', 'unknown environment format'],
+  ] as const) {
+    writeFileSync(join(root, file), content);
+    const failed = await client.callTool({ name: 'environments' });
+    rmSync(join(root, file));
+    const text = JSON.stringify(failed.content);
+    expect(failed.isError).toBe(true);
+    expect(text).toContain(message);
+    expect(text).not.toMatch(/secret|private detail/);
+  }
+  expect((await call('environments')).environments).toHaveLength(3);
+});
 
 test('reports a missing executable and remains responsive', async () => {
   await client.close();

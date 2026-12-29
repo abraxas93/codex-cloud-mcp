@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   closeSync,
   constants,
+  createReadStream,
   fstatSync,
   lstatSync,
   mkdirSync,
@@ -12,6 +13,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { stripVTControlCharacters } from 'node:util';
 import * as z from 'zod/v4';
 import type { TestResult, TestSummary } from './Outcome.js';
 import type { ProcessId } from './Processes.js';
@@ -69,6 +72,8 @@ export interface Run {
   exitCode?: number | null;
   error?: string;
   warning?: string;
+  /** The CLI lost the cloud stream after the turn started. */
+  disconnected?: true;
   /** What Codex asked before it ended its turn with `needs_input`. */
   question?: string;
   worktree?: Worktree;
@@ -154,6 +159,26 @@ export function diagnostic(directory: string): string {
     readSync(fd, buf, 0, buf.length, size - buf.length);
     return buf.toString().trim();
   });
+}
+
+// The full line of CLI 0.180.0. Its parts also occur in other errors.
+const streamEnded =
+  'Error: app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect.';
+
+/**
+ * The CLI gives up when the stream breaks, but the turn goes on in the cloud.
+ * Only stderr tells this from a real failure. With any other error next to it
+ * nobody can tell which one ended the CLI, so that does not count.
+ */
+export async function lostStream(directory: string): Promise<boolean> {
+  let found = false;
+  const input = createReadStream(join(directory, 'stderr.log'));
+  for await (const raw of createInterface({ input })) {
+    const line = stripVTControlCharacters(raw).trim();
+    if (line === streamEnded) found = true;
+    else if (/^error\b/i.test(line)) return false;
+  }
+  return found;
 }
 
 interface Page {

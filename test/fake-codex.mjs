@@ -19,6 +19,13 @@ let input = '';
 for await (const chunk of process.stdin.setEncoding('utf8')) input += chunk;
 // The server adds a note to prompts for a saved environment.
 const [prompt] = input.split('\n\nNote from codex-cloud-mcp:');
+if (
+  args.includes('resume') &&
+  existsSync(join(process.env.CODEX_CWD, 'busy'))
+) {
+  process.stderr.write('Error: remote thread already has an active turn\n');
+  process.exit(1);
+}
 if (prompt === 'reject before turn') process.exit(1);
 if (prompt === 'reject after turn started') {
   // Like the CLI when the API rejects a turn: its settings stay in the thread.
@@ -66,9 +73,11 @@ if (prompt.startsWith('script ')) {
   // Runs a list of steps: what Codex would do and what it would report.
   // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
   const send = (event) => process.stdout.write(JSON.stringify(event) + '\n');
-  send({ type: 'thread.started', thread_id: threadId });
+  const steps = JSON.parse(prompt.slice(7));
+  if (!steps[0].anonymous)
+    send({ type: 'thread.started', thread_id: threadId });
   send({ type: 'turn.started' });
-  for (const step of JSON.parse(prompt.slice(7))) {
+  for (const step of steps) {
     if (step.write) writeFileSync(step.write, step.text ?? 'new\n');
     if (step.item) send({ type: 'item.completed', item: step.item });
     if (step.spawn) {
@@ -83,9 +92,14 @@ if (prompt.startsWith('script ')) {
       writeFileSync(step.spawn, String(child.pid));
     }
     if (step.event) send(step.event);
+    if (step.stderr) process.stderr.write(step.stderr);
     if (step.answer) writeFileSync(output, step.answer);
     if (step.hang)
       await new Promise((done) => globalThis.setTimeout(done, 60_000));
+    if (step.signal) {
+      process.kill(process.pid, step.signal);
+      await setTimeout(60_000);
+    }
     if (step.exit !== undefined) process.exit(step.exit);
   }
   send({ type: 'turn.completed' });

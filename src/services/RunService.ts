@@ -19,7 +19,12 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Logger } from '../logger.js';
 import type { ModelService, ThreadSettings } from './ModelService.js';
-import { readReport, writeInstructions } from './Outcome.js';
+import {
+  progressOf,
+  readReport,
+  writeInstructions,
+  type Progress,
+} from './Outcome.js';
 import {
   identify,
   isRunning,
@@ -32,6 +37,7 @@ import {
   ensureDirectory,
   environmentWarning,
   findThread,
+  lostStream,
   page,
   requestStop,
   runIdSchema,
@@ -219,6 +225,15 @@ function acquire(path: string): boolean {
  */
 const environmentNote = `Note from codex-cloud-mcp: the cloud environment may still be starting. If it is reported as starting, pending or unavailable, wait and check again for up to two minutes before you give up. Repositories may be in subdirectories of the first working directory, so locate the one you need before you begin. If the environment is still not ready, stop and say so and do not guess the answer.`;
 
+const lostConnection =
+  'The connection to Codex Cloud was lost, but Codex may still be working there. Its messages so far are in `partial` of result.';
+
+const howToContinue =
+  'Call resume with this threadId and ask for the full final answer. While the previous turn still runs, Codex refuses that with "thread already has an active turn": try again a few minutes later.';
+
+const unknownThread =
+  'The CLI did not report a threadId, so look for the task in Codex Cloud before you start it again.';
+
 const interrupted: Record<Target, string> = {
   cloud: 'Check Codex Cloud before retrying.',
   local:
@@ -315,9 +330,13 @@ export class RunService {
     checkBranchOptions(request);
     if (target === 'cloud') {
       // The cloud keeps both settings itself. Record them without sending them.
+      // A turn that lost its connection had started, so its settings count.
+      const accepted = history.filter(
+        (run) => hasAnswer(run) || run.disconnected,
+      );
       const inherited = {
-        model: answered.find((run) => run.model)?.model,
-        effort: answered.find((run) => run.effort)?.effort,
+        model: accepted.find((run) => run.model)?.model,
+        effort: accepted.find((run) => run.effort)?.effort,
       };
       this.limits.checkModel(inherited.model);
       // Codex may have to start the environment again, for example after a stop.
@@ -570,7 +589,7 @@ export class RunService {
             runId,
             error: String(error),
           });
-          if (this.active.has(runId)) timer = setTimeout(expire, 60_000);
+          if (this.active.has(runId)) timer = setTimeout(expire, 5000);
         },
       );
     };
@@ -587,6 +606,7 @@ export class RunService {
     const report = await readReport(directory);
     const done =
       report.answered && (exit ? exit.code === 0 : report.turn === 'completed');
+    findThread(run);
     run.stop = stopRequest(directory);
     run.exitCode = exit?.code;
     if (done) {
@@ -597,6 +617,15 @@ export class RunService {
     } else if (run.stop) {
       run.status = 'stopped';
       if (run.target === 'cloud') run.warning = cloudStopped;
+    } else if (
+      run.target === 'cloud' &&
+      report.turn === 'started' &&
+      exit?.code === 1 &&
+      (await lostStream(directory))
+    ) {
+      run.status = 'interrupted';
+      run.disconnected = true;
+      run.error = `${lostConnection} ${run.threadId ? howToContinue : unknownThread}`;
     } else if (exit ? this.closing : report.turn !== 'failed') {
       run.status = 'interrupted';
       run.error = `Local CLI interrupted during server shutdown. ${interrupted[run.target]}`;
@@ -607,7 +636,6 @@ export class RunService {
           ? 'Codex exited without writing result.md'
           : `Codex exited (${exit?.signal ?? exit?.code ?? 'unknown code'}): ${report.error || diagnostic(directory) || run.error || 'see events.jsonl'}`;
     }
-    findThread(run);
     run.outcome = { tests: report.tests, testSummary: report.testSummary };
     if (worktree)
       run.outcome.git = await saveWork(
@@ -777,14 +805,14 @@ export class RunService {
     return page(run.directory, offset, limit, run.status === 'running');
   }
 
-  async result(runId: string): Promise<Run & { result: string | null }> {
+  /** `partial` holds the messages of a run that has no final answer. */
+  async result(
+    runId: string,
+  ): Promise<Run & { result: string | null } & Partial<Progress>> {
     const run = await this.status(runId);
-    return {
-      ...run,
-      result: hasAnswer(run)
-        ? textFile(join(run.directory, 'result.md'))
-        : null,
-    };
+    if (hasAnswer(run))
+      return { ...run, result: textFile(join(run.directory, 'result.md')) };
+    return { ...run, result: null, ...(await progressOf(run.directory)) };
   }
 
   async close(): Promise<void> {
