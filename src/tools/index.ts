@@ -37,6 +37,27 @@ const branch = z
   .describe(
     'With workspace-write only. Name of the new branch. Default: codex/<start of runId>',
   );
+const task = z
+  .string()
+  .trim()
+  .regex(/^[^\r\n]{1,200}$/)
+  .describe(
+    'Which thread or task asks for this run, such as an ID and a title. Shown by status and list',
+  );
+const requestKey = z
+  .string()
+  .trim()
+  .regex(/^[^\r\n]{1,200}$/)
+  .describe(
+    'Unique key of this request. A repeated call with the same key and parameters returns the first run with reused: true, in any state. Other parameters are an error',
+  );
+const maxMinutes = z
+  .number()
+  .positive()
+  .max(10_000)
+  .describe(
+    'Stop the run after this time. Default and upper limit: the server setting CODEX_MAX_MINUTES',
+  );
 const run = z.strictObject({ runId: runIdSchema });
 const readOnly = { readOnlyHint: true, openWorldHint: false };
 const submit = {
@@ -68,7 +89,7 @@ export function registerTools(
     'start',
     {
       description:
-        'Start a Codex conversation in Codex Cloud, or on this computer with target "local". May consume quota. Poll status with the returned runId. A local run can also read files outside cwd: name other repositories by absolute path in the prompt. With sandbox "workspace-write" Codex edits a separate worktree, and its changes are committed there to a new branch. Nothing is pushed or merged.',
+        'Start a Codex conversation in Codex Cloud, or on this computer with target "local". May consume quota. Call wait with the returned runId to get the outcome. A local run can also read files outside cwd: name other repositories by absolute path in the prompt. With sandbox "workspace-write" Codex edits a separate worktree, and its changes are committed there to a new branch. Nothing is pushed or merged.',
       inputSchema: z.strictObject({
         prompt,
         target: z
@@ -91,6 +112,9 @@ export function registerTools(
         sandbox: sandbox.optional(),
         base: base.optional(),
         branch: branch.optional(),
+        task: task.optional(),
+        requestKey: requestKey.optional(),
+        maxMinutes: maxMinutes.optional(),
       }),
       annotations: submit,
     },
@@ -130,6 +154,9 @@ export function registerTools(
           .optional(),
         base: base.optional(),
         branch: branch.optional(),
+        task: task.optional(),
+        requestKey: requestKey.optional(),
+        maxMinutes: maxMinutes.optional(),
       }),
       annotations: submit,
     },
@@ -182,9 +209,14 @@ export function registerTools(
     'list',
     {
       description: 'List saved cloud and local runs, newest first.',
+      inputSchema: z.strictObject({
+        task: task
+          .describe('Only runs whose task contains this text, in any case')
+          .optional(),
+      }),
       annotations: readOnly,
     },
-    () => call('list', () => runs.list()),
+    ({ task }) => call('list', () => runs.list(task)),
   );
 
   server.registerTool(
@@ -196,6 +228,28 @@ export function registerTools(
       annotations: readOnly,
     },
     ({ runId }) => call('status', () => runs.status(runId)),
+  );
+
+  server.registerTool(
+    'wait',
+    {
+      description:
+        'Wait until a run ends and return its status, instead of polling status. If the time is up first, the answer still says running: call wait again. Waiting never affects the run.',
+      inputSchema: run.extend({
+        timeoutSeconds: z
+          .number()
+          .int()
+          .min(1)
+          .max(600)
+          .describe(
+            'Default: 45. Keep it below the tool call limit of your MCP client, often 60 seconds',
+          )
+          .optional(),
+      }),
+      annotations: readOnly,
+    },
+    ({ runId, timeoutSeconds = 45 }, { mcpReq }) =>
+      call('wait', () => runs.wait(runId, timeoutSeconds, mcpReq.signal)),
   );
 
   server.registerTool(

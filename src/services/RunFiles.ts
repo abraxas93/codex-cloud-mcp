@@ -72,6 +72,12 @@ export interface Run {
   ownerStartedAt?: string;
   /** The Codex process. Missing in runs of versions before 3.3.0. */
   cli?: ProcessId;
+  /** Which thread or task asked for the run. */
+  task?: string;
+  requestKey?: string;
+  requestHash?: string;
+  /** The server that started the run stops it after this time. */
+  maxMinutes?: number;
 }
 
 export function save(run: Run): void {

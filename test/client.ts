@@ -18,27 +18,37 @@ export let root: string;
 
 export async function connect(
   bin = resolve('test/fake-codex.mjs'),
+  env: Record<string, string> = {},
 ): Promise<void> {
-  client = new Client({ name: 'test', version: '1' });
-  await client.connect(
-    new StdioClientTransport({
-      command: process.execPath,
-      args: [
-        '--import',
-        'tsx',
-        '--import',
-        './test/fake-cloud.mjs',
-        'src/index.ts',
-      ],
-      env: {
-        PATH: process.env.PATH!,
-        CODEX_BIN: bin,
-        CODEX_CWD: root,
-        CODEX_CLOUD_DIR: join(root, 'runs'),
-      },
-      stderr: 'pipe',
-    }),
-  );
+  ({ client } = await open(bin, env));
+}
+
+/** Starts one more MCP process that shares the run directory. */
+export async function open(
+  bin = resolve('test/fake-codex.mjs'),
+  env: Record<string, string> = {},
+): Promise<{ client: Client; pid: number }> {
+  const client = new Client({ name: 'test', version: '1' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [
+      '--import',
+      'tsx',
+      '--import',
+      './test/fake-cloud.mjs',
+      'src/index.ts',
+    ],
+    env: {
+      PATH: process.env.PATH!,
+      CODEX_BIN: bin,
+      CODEX_CWD: root,
+      CODEX_CLOUD_DIR: join(root, 'runs'),
+      ...env,
+    },
+    stderr: 'pipe',
+  });
+  await client.connect(transport);
+  return { client, pid: transport.pid! };
 }
 
 beforeEach(async () => {
@@ -53,8 +63,9 @@ afterEach(async () => {
 export async function call(
   name: string,
   args: Record<string, unknown> = {},
+  on = client,
 ): Promise<Record<string, unknown>> {
-  const res = await client.callTool({ name, arguments: args });
+  const res = await on.callTool({ name, arguments: args });
   expect(res.isError, JSON.stringify(res.content)).toBeFalsy();
   return res.structuredContent as Record<string, unknown>;
 }
@@ -72,8 +83,9 @@ export async function waitFor(runId: unknown, expected: object): Promise<void> {
 export async function failure(
   name: string,
   args: Record<string, unknown> = {},
+  on = client,
 ): Promise<string> {
-  const res = await client.callTool({ name, arguments: args });
+  const res = await on.callTool({ name, arguments: args });
   expect(res.isError).toBe(true);
   return JSON.stringify(res.content);
 }
