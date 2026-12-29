@@ -159,6 +159,9 @@ export class RunService {
       (run) => run.threadId === request.threadId,
     );
     const known = history[0];
+    // A rejected resume already has a threadId and the requested settings
+    // on disk, even if the CLI never started a turn.
+    const completed = history.filter((run) => run.status === 'completed');
     if (known && request.target && request.target !== known.target)
       throw new Error(`This thread belongs to target "${known.target}"`);
     const target = request.target ?? known?.target ?? 'cloud';
@@ -172,8 +175,8 @@ export class RunService {
         prompt,
         { ...request, target },
         {
-          model: history.find((run) => run.model)?.model,
-          effort: history.find((run) => run.effort)?.effort,
+          model: completed.find((run) => run.model)?.model,
+          effort: completed.find((run) => run.effort)?.effort,
         },
       );
     const cwd = request.cwd ?? known?.cwd;
@@ -181,7 +184,7 @@ export class RunService {
     if (request.model) await this.models.check(request.model, request.effort);
     return this.run(prompt, {
       ...request,
-      ...(await this.localSettings(request, known)),
+      ...(await this.localSettings(request, completed[0])),
       target,
       cwd,
     });
@@ -205,18 +208,25 @@ export class RunService {
         error: String(error),
       });
     }
-    if (!saved.model && known?.model) saved = known;
-    if (!model) {
-      if (!saved.model)
-        throw new Error(
-          'Cannot tell which model this thread used. Pass model to resume it',
-        );
-      return { model: saved.model, effort: effort ?? saved.effort };
-    }
-    // Another model may not know the effort of the previous one.
-    const keeps =
-      saved.effort && (await this.models.supports(model, saved.effort));
-    return { model, effort: keeps ? saved.effort : undefined };
+    const previous = saved.model ?? known?.model;
+    const selected = model ?? previous;
+    if (!selected)
+      throw new Error(
+        'Cannot tell which model this thread used. Pass model to resume it',
+      );
+    if (effort) return { model: selected, effort };
+    // Codex can report either field independently. Only fill in a missing
+    // effort from history when the previous model still matches.
+    const inherited =
+      saved.effort ?? (previous === known?.model ? known?.effort : undefined);
+    const effortModel = saved.effort ? saved.model : known?.model;
+    if (
+      inherited &&
+      (model || selected !== effortModel) &&
+      !(await this.models.supports(selected, inherited))
+    )
+      return { model: selected };
+    return { model: selected, effort: inherited };
   }
 
   /** `inherited` settings are only recorded, not passed to the CLI. */
@@ -284,7 +294,7 @@ export class RunService {
         }
         findThread(run);
         save(run);
-        this.settle(run);
+        if (run.status === 'completed') this.settle(run);
       } catch (error) {
         this.logger.error('Cannot finalize run', {
           runId,
@@ -313,9 +323,25 @@ export class RunService {
     if (run.model && run.effort) return;
     const lookup = this.models
       .ofThread(threadId)
-      .then(({ model, effort }) => {
+      .then(({ model, effort, updatedAt }) => {
+        // thread/read describes the current thread. A second MCP process can
+        // already have resumed it. Each run is saved before its CLI starts.
+        if (
+          updatedAt !== undefined &&
+          run.finishedAt &&
+          updatedAt * 1000 > Date.parse(run.finishedAt)
+        )
+          return;
+        if (
+          this.history().some(
+            (other) =>
+              other.threadId === threadId &&
+              other.runId !== runId &&
+              other.startedAt >= run.startedAt,
+          )
+        )
+          return;
         run.model ??= model;
-        // Another turn may have changed the thread since. Skip its effort.
         if (run.model === model) run.effort ??= effort;
         save(run);
       })

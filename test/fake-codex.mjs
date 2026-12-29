@@ -16,6 +16,7 @@ if (args[0] === 'app-server') {
 const input = readFileSync(0, 'utf8');
 // The server adds a note to prompts for a saved environment.
 const [prompt] = input.split('\n\nNote from codex-cloud-mcp:');
+if (prompt === 'reject before turn') process.exit(1);
 const output = args[args.indexOf('-o') + 1];
 const resume = prompt === 'continue';
 if (prompt.startsWith('echo')) {
@@ -133,6 +134,10 @@ async function serveAppServer() {
       assert.deepEqual(received, ['initialize', 'initialized', method]);
       assert.deepEqual(params, { threadId });
       if (existsSync('thread.json')) {
+        if (existsSync('pause-read')) {
+          writeFileSync('read-started', '');
+          while (existsSync('pause-read')) await setTimeout(10);
+        }
         // Long enough for a poll to arrive before the answer.
         await setTimeout(200);
         const thread = JSON.parse(readFileSync('thread.json', 'utf8'));
