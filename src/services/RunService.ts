@@ -571,7 +571,7 @@ export class RunService {
           : `Codex exited (${exit?.signal ?? exit?.code ?? 'unknown code'}): ${report.error || diagnostic(directory) || run.error || 'see events.jsonl'}`;
     }
     findThread(run);
-    run.outcome = { tests: report.tests };
+    run.outcome = { tests: report.tests, testSummary: report.testSummary };
     if (worktree)
       run.outcome.git = await saveWork(
         worktree,
