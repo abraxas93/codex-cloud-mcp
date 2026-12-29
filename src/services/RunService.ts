@@ -34,17 +34,16 @@ import {
 } from './Processes.js';
 import {
   diagnostic,
-  disconnected,
   ensureDirectory,
   environmentWarning,
   findThread,
+  lostStream,
   page,
   requestStop,
   runIdSchema,
   save,
   stopRequest,
   textFile,
-  threadIsBusy,
   type Run,
   type Sandbox,
   type Target,
@@ -141,11 +140,7 @@ function cliArguments(directory: string, options: Options): string[] {
   return args;
 }
 
-function launch(
-  directory: string,
-  options: Options,
-  again = false,
-): ChildProcess {
+function launch(directory: string, options: Options): ChildProcess {
   // Child stdout/stderr go directly to disk, separate from the MCP transport.
   const streams: number[] = [];
   const env = { ...process.env };
@@ -153,11 +148,9 @@ function launch(
     env.TMPDIR = join(directory, 'tmp');
     mkdirSync(env.TMPDIR, { mode: 0o700 });
   }
-  // An answer must come from this attempt.
-  if (again) rmSync(join(directory, 'result.md'), { force: true });
   try {
     for (const file of ['events.jsonl', 'stderr.log']) {
-      streams.push(openSync(join(directory, file), again ? 'w' : 'wx', 0o600));
+      streams.push(openSync(join(directory, file), 'wx', 0o600));
     }
     return spawn(
       process.env.CODEX_BIN || 'codex',
@@ -236,28 +229,16 @@ const lostConnection =
   'The connection to Codex Cloud was lost, but Codex may still be working there. Its messages so far are in `partial` of result.';
 
 const howToContinue =
-  'Call resume with this threadId and ask for the full final answer: the prompt is delivered when the current turn ends.';
+  'Call resume with this threadId and ask for the full final answer. While the previous turn still runs, Codex refuses that with "thread already has an active turn": try again a few minutes later.';
 
 const unknownThread =
   'The CLI did not report a threadId, so look for the task in Codex Cloud before you start it again.';
-
-const threadBusy =
-  'Codex still works on the previous turn of this thread. The prompt is sent again until that turn ends. This wait counts toward maxMinutes.';
-
-const neverSent =
-  'The prompt was never sent, because the thread was still busy. Its previous turn was not stopped.';
 
 const interrupted: Record<Target, string> = {
   cloud: 'Check Codex Cloud before retrying.',
   local:
     'The local task stopped. Resume its threadId if present, or start again.',
 };
-
-/** How the CLI ended. */
-interface Exit {
-  code: number | null;
-  signal: NodeJS.Signals | null;
-}
 
 function hasAnswer(run: Run): boolean {
   return run.status === 'completed' || run.status === 'needs_input';
@@ -270,8 +251,6 @@ export class RunService {
   private readonly active = new Map<string, ChildProcess>();
   // Runs that ended, but whose Git state and model are still being recorded.
   private readonly settling = new Map<string, Promise<void>>();
-  // Runs between two attempts to reach a busy cloud thread.
-  private readonly pausing = new Set<Promise<void>>();
   private readonly registry: RunRegistry;
   private closing = false;
   private self?: ProcessId;
@@ -360,8 +339,6 @@ export class RunService {
         effort: accepted.find((run) => run.effort)?.effort,
       };
       this.limits.checkModel(inherited.model);
-      // A typo in the setting must fail here and not in the middle of a run.
-      void this.limits.retryMs;
       // Codex may have to start the environment again, for example after a stop.
       const addedToPrompt = history.some((run) => run.env)
         ? environmentNote
@@ -554,33 +531,36 @@ export class RunService {
       );
     }
 
+    child.on('error', (error) => {
+      run.error = error.message;
+    });
     const cancelLimit = this.limitTime(run);
-    const text = options.addedToPrompt
-      ? `${prompt}\n\n${options.addedToPrompt}`
-      : prompt;
-    const end = (exit: Exit): void => {
+    child.once('close', (code, signal) => {
       cancelLimit();
-      this.settle(run, exit);
-    };
-    const follow = (current: ChildProcess): void => {
-      current.on('error', (error) => {
-        run.error = error.message;
-      });
-      current.once('close', (code, signal) => {
-        // The CLI reports a refusal with exit code 1. A signal is no refusal.
-        if (code === 1 && options.threadId && this.mustWait(run)) {
-          const retried = this.retry(run, options, follow, end).finally(() =>
-            this.pausing.delete(retried),
-          );
-          this.pausing.add(retried);
-          return;
-        }
-        end({ code, signal });
-      });
-      // The CLI may close stdin early on authentication or argument errors.
-      current.stdin?.on('error', () => {}).end(text);
-    };
-    follow(child);
+      const finished = this.finish(run, { code, signal })
+        // After a failure here, the next status request tries again.
+        .finally(() => {
+          this.active.delete(runId);
+          this.registry.release(runId);
+        })
+        .then(() => this.recordModel(run))
+        .catch((error: unknown) => {
+          this.logger.error('Cannot finalize run', {
+            runId,
+            error: String(error),
+          });
+        })
+        .finally(() => this.settling.delete(runId));
+      this.settling.set(runId, finished);
+    });
+    // The CLI may close stdin early on authentication or argument errors.
+    child.stdin
+      ?.on('error', () => {})
+      .end(
+        options.addedToPrompt
+          ? `${prompt}\n\n${options.addedToPrompt}`
+          : prompt,
+      );
     // A short run can end below. The answer still describes the start.
     const started = { ...run };
     // Without its identity the run works, but it cannot be stopped.
@@ -597,73 +577,6 @@ export class RunService {
     // After the end, only the final state may be saved.
     if (run.status === 'running') save(run);
     return { ...started, cli: run.cli };
-  }
-
-  private settle(run: Run, exit: Exit): void {
-    const { runId } = run;
-    const finished = this.finish(run, exit)
-      // After a failure here, the next status request tries again.
-      .finally(() => {
-        this.active.delete(runId);
-        this.registry.release(runId);
-      })
-      .then(() => this.recordModel(run))
-      .catch((error: unknown) => {
-        this.logger.error('Cannot finalize run', {
-          runId,
-          error: String(error),
-        });
-      })
-      .finally(() => this.settling.delete(runId));
-    this.settling.set(runId, finished);
-  }
-
-  /** A cloud thread accepts no prompt while its previous turn still runs. */
-  private mustWait({ target, directory }: Run): boolean {
-    return (
-      target === 'cloud' &&
-      !this.closing &&
-      !stopRequest(directory) &&
-      threadIsBusy(directory)
-    );
-  }
-
-  /** Starts the CLI again after a pause, unless the run was stopped. */
-  private async retry(
-    run: Run,
-    options: Options,
-    follow: (child: ChildProcess) => void,
-    end: (exit: Exit) => void,
-  ): Promise<void> {
-    const { runId, directory } = run;
-    let child: ChildProcess;
-    try {
-      run.waiting = true;
-      run.warning = threadBusy;
-      save(run);
-      const next = Date.now() + this.limits.retryMs;
-      while (Date.now() < next && !this.closing && !stopRequest(directory))
-        await sleep(Math.min(250, this.limits.retryMs));
-      if (this.closing || stopRequest(directory))
-        return end({ code: 1, signal: null });
-      child = launch(directory, options, true);
-      this.active.set(runId, child);
-      await once(child, 'spawn');
-    } catch (error) {
-      run.error = String(error);
-      return end({ code: 1, signal: null });
-    }
-    follow(child);
-    // The note stays on disk until `stop` can find the new process.
-    const cli = await identify(child.pid!).catch(() => undefined);
-    // After the end, only the final state may be saved.
-    if (run.status !== 'running' || this.active.get(runId) !== child) return;
-    run.cli = cli;
-    delete run.waiting;
-    delete run.warning;
-    save(run);
-    // A stop request that came during the launch found no process to end.
-    if (run.cli && stopRequest(directory)) await terminate(run.cli, 10_000);
   }
 
   /** Stops the run when its time is up. Returns a function that cancels it. */
@@ -685,18 +598,17 @@ export class RunService {
   }
 
   /** Saves the final state. `exit` is unknown after the owner was lost. */
-  private async finish(run: Run, exit?: Exit): Promise<void> {
+  private async finish(
+    run: Run,
+    exit?: { code: number | null; signal: NodeJS.Signals | null },
+  ): Promise<void> {
     const { runId, directory, worktree } = run;
     const report = await readReport(directory);
     const done =
       report.answered && (exit ? exit.code === 0 : report.turn === 'completed');
-    const unsent = run.target === 'cloud' && threadIsBusy(directory);
     findThread(run);
     run.stop = stopRequest(directory);
     run.exitCode = exit?.code;
-    // The note about a busy thread ends with the wait.
-    delete run.warning;
-    delete run.waiting;
     if (done) {
       run.status = report.question ? 'needs_input' : 'completed';
       run.question = report.question;
@@ -704,22 +616,19 @@ export class RunService {
         run.target === 'cloud' ? environmentWarning(directory) : undefined;
     } else if (run.stop) {
       run.status = 'stopped';
-      if (run.target === 'cloud')
-        run.warning = unsent ? neverSent : cloudStopped;
+      if (run.target === 'cloud') run.warning = cloudStopped;
     } else if (
       run.target === 'cloud' &&
       report.turn === 'started' &&
-      (!exit || exit.code === 1) &&
-      disconnected(directory)
+      exit?.code === 1 &&
+      (await lostStream(directory))
     ) {
       run.status = 'interrupted';
       run.disconnected = true;
       run.error = `${lostConnection} ${run.threadId ? howToContinue : unknownThread}`;
     } else if (exit ? this.closing : report.turn !== 'failed') {
       run.status = 'interrupted';
-      run.error = unsent
-        ? `The server ended during the wait. ${neverSent}`
-        : `Local CLI interrupted during server shutdown. ${interrupted[run.target]}`;
+      run.error = `Local CLI interrupted during server shutdown. ${interrupted[run.target]}`;
     } else {
       run.status = 'failed';
       run.error =
@@ -790,8 +699,6 @@ export class RunService {
     if (run.status !== 'running') return run;
     findThread(run);
     if (await this.registry.hasOwner(run)) return run;
-    // A waiting run has no process, so its record can be finished right away.
-    if (!run.cli && run.waiting) return this.recover(run);
     if (!run.cli) {
       run.status = 'interrupted';
       run.error = `Lost contact with the local CLI. ${interrupted[run.target]}`;
@@ -824,14 +731,13 @@ export class RunService {
   async stop(runId: string, reason?: string): Promise<StopResult> {
     let run = await this.status(runId);
     if (run.status !== 'running') return run;
-    if (!run.cli && !run.waiting)
+    if (!run.cli)
       throw new Error(
         'Cannot identify the Codex process of this run, so nothing was stopped. It was started by an older version of this server or has just started',
       );
     requestStop(run.directory, reason);
     // The cloud needs the CLI long enough to receive the interrupt.
-    if (run.cli)
-      await terminate(run.cli, run.target === 'cloud' ? 10_000 : 4000);
+    await terminate(run.cli, run.target === 'cloud' ? 10_000 : 4000);
     const deadline = Date.now() + 20_000;
     while ((run = await this.status(runId)).status === 'running') {
       if (Date.now() > deadline)
@@ -928,8 +834,6 @@ export class RunService {
         }
       }),
     );
-    // A pause ends at once and hands its run over to `settling`.
-    await Promise.all(this.pausing);
     await Promise.all(this.settling.values());
   }
 }

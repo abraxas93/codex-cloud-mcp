@@ -125,7 +125,7 @@ export function registerTools(
     'resume',
     {
       description:
-        'Send another prompt to a Codex thread after its previous turn finishes. If a cloud thread is still busy, the run waits for that turn and `warning` says so. The wait counts toward maxMinutes and occupies a run slot. Creates a new run. May consume quota. The thread keeps its model and effort. If it was started here with env, the note about waiting for the environment is added again, see addedToPrompt.',
+        'Send another prompt to a Codex thread after its previous turn finishes. If a cloud thread is still busy, the run fails with "thread already has an active turn" and the prompt is not sent: try again later with a new requestKey. Creates a new run. May consume quota. The thread keeps its model and effort. If it was started here with env, the note about waiting for the environment is added again, see addedToPrompt.',
       inputSchema: z.strictObject({
         prompt,
         threadId: z.uuid(),
@@ -271,7 +271,7 @@ export function registerTools(
     'result',
     {
       description:
-        'Get the exact final Markdown message for a run that is completed or needs input, or null with status and any error. Without a final answer, `partial` holds the messages that Codex wrote so far, or an empty string. They are progress notes, not a result. `partialTruncated: true` means that older messages were left out: read them with events.',
+        'Get the exact final Markdown message for a run that is completed or needs input, or null with status and any error. Without a final answer, `partial` holds the messages that Codex wrote so far, or an empty string. They are progress notes, not a result. `partialTruncated: true` means that older messages were left out: they are in events.jsonl in `directory`.',
       inputSchema: run,
       annotations: readOnly,
     },

@@ -20,21 +20,10 @@ for await (const chunk of process.stdin.setEncoding('utf8')) input += chunk;
 // The server adds a note to prompts for a saved environment.
 const [prompt] = input.split('\n\nNote from codex-cloud-mcp:');
 if (
-  (args.includes('resume') || prompt === 'refuse') &&
+  args.includes('resume') &&
   existsSync(join(process.env.CODEX_CWD, 'busy'))
 ) {
-  // The file can describe an unusual refusal.
-  const text = readFileSync(join(process.env.CODEX_CWD, 'busy'), 'utf8');
-  const { stdout, stderr, answer, signal } = JSON.parse(text || '{}');
-  if (stdout) process.stdout.write(stdout);
-  if (answer) writeFileSync(args[args.indexOf('-o') + 1], answer);
-  process.stderr.write(
-    stderr ?? 'Error: remote thread already has an active turn\n',
-  );
-  if (signal) {
-    process.kill(process.pid, signal);
-    await setTimeout(60_000);
-  }
+  process.stderr.write('Error: remote thread already has an active turn\n');
   process.exit(1);
 }
 if (prompt === 'reject before turn') process.exit(1);
@@ -84,9 +73,11 @@ if (prompt.startsWith('script ')) {
   // Runs a list of steps: what Codex would do and what it would report.
   // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
   const send = (event) => process.stdout.write(JSON.stringify(event) + '\n');
-  send({ type: 'thread.started', thread_id: threadId });
+  const steps = JSON.parse(prompt.slice(7));
+  if (!steps[0].anonymous)
+    send({ type: 'thread.started', thread_id: threadId });
   send({ type: 'turn.started' });
-  for (const step of JSON.parse(prompt.slice(7))) {
+  for (const step of steps) {
     if (step.write) writeFileSync(step.write, step.text ?? 'new\n');
     if (step.item) send({ type: 'item.completed', item: step.item });
     if (step.spawn) {

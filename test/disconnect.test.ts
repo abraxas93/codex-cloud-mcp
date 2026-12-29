@@ -1,9 +1,7 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
-import { ModelService } from '../src/services/ModelService.js';
-import { RunService } from '../src/services/RunService.js';
-import { call, client, connect, failure, root, waitFor } from './client.js';
+import { call, root, waitFor } from './client.js';
 import { peer, restart } from './peers.js';
 
 const threadId = '01900000-0000-7000-8000-000000000001';
@@ -34,6 +32,16 @@ test('reports a lost cloud connection and keeps what Codex wrote', async () => {
   });
 });
 
+test('does not suggest resume without a thread ID', async () => {
+  const { runId } = await call('start', {
+    prompt: script({ anonymous: true }, { stderr: lost, exit: 1 }),
+  });
+  const run = await call('wait', { runId });
+  expect(run).toMatchObject({ status: 'interrupted', disconnected: true });
+  expect(run.error).toContain('did not report a threadId');
+  expect(run.error).not.toContain('resume');
+});
+
 test('does not call other failures a lost connection', async () => {
   const cases = [
     // The same text from a local run, after an error, and before the turn.
@@ -49,7 +57,14 @@ test('does not call other failures a lost connection', async () => {
     // The stream recovered, and something else ended the CLI.
     ...[
       { stderr: lost + 'Error: quota exceeded\n', exit: 1 },
-      { stderr: 'Warning: upstream disconnected: stream disconnected\n' },
+      { stderr: lost + '  Error: quota exceeded\n' },
+      { stderr: lost + '\u001b[31mError: quota exceeded\u001b[0m\n' },
+      { stderr: lost + 'error: quota exceeded\n' },
+      { stderr: 'Error: cannot parse:\n' + lost },
+      { stderr: `Error: cannot parse "${lost.trim()}"\n` },
+      { stderr: 'Error: upstream disconnected\n' },
+      { stderr: 'Error: Cloud stream ended\n' },
+      { stderr: 'Warning: ' + lost },
       { stderr: lost, exit: 0 },
       { stderr: lost, exit: 2 },
       { stderr: lost, signal: 'SIGTERM' },
@@ -66,11 +81,14 @@ test('does not call other failures a lost connection', async () => {
   expect(await call('result', { runId })).not.toHaveProperty('partial');
 });
 
-test('recognizes a lost connection in each known form', async () => {
+test('recognizes a lost connection among other output', async () => {
   for (const stderr of [
-    'Error: Cloud stream ended\n',
-    'Error: app-server stream disconnected\n',
-    lost + 'note: more output\n'.repeat(3000),
+    lost,
+    lost.trimEnd(),
+    lost.replace('\n', '\r\n'),
+    `\u001b[31mError:\u001b[0m${lost.slice('Error:'.length)}`,
+    'Warning: slow network\n' + lost,
+    lost + 'note: more output\n'.repeat(100_000),
   ]) {
     const { runId } = await call('start', {
       prompt: script({ stderr, exit: 1 }),
@@ -136,201 +154,53 @@ test('keeps the settings of a thread whose first turn lost its connection', asyn
   expect(next).toMatchObject(settings);
 });
 
-test('sends a prompt to a busy cloud thread when its turn ends', async () => {
-  await restart({ CODEX_RETRY_SECONDS: '0.3' });
+test('refuses a prompt for a busy thread and never sends it again', async () => {
   const first = await call('start', { prompt: drop });
   await call('wait', { runId: first.runId });
   writeFileSync(busy(), '');
   const { runId } = await call('resume', { threadId, prompt: 'echo again' });
-  await waitFor(runId, {
-    status: 'running',
-    waiting: true,
-    warning: expect.stringContaining('previous turn'),
-  });
-  expect(await call('wait', { runId, timeoutSeconds: 2 })).toMatchObject({
-    status: 'running',
-  });
-  rmSync(busy());
-  const run = await call('wait', { runId });
-  expect(run.status).toBe('completed');
-  expect(run).not.toHaveProperty('waiting');
-  expect(run).not.toHaveProperty('warning');
-  const { result } = await call('result', { runId });
-  expect(JSON.parse(String(result))).toMatchObject({ input: 'echo again' });
-});
-
-test('ends the wait for a busy thread on stop, time limit and shutdown', async () => {
-  writeFileSync(busy(), '');
-  const resume = { threadId, prompt: 'echo', target: 'cloud' };
-  const stopped = await call('resume', resume);
-  await waitFor(stopped.runId, { waiting: true });
-  const expected = {
-    status: 'stopped',
-    warning: expect.stringContaining('never sent'),
-  };
-  expect(await call('stop', { runId: stopped.runId })).toMatchObject(expected);
-
-  // On a slow computer the time can be up before the first refusal.
-  const late = await call('resume', { ...resume, maxMinutes: 0.1 });
-  expect(await call('wait', { runId: late.runId })).toMatchObject({
-    status: 'stopped',
-    stop: { reason: expect.stringContaining('Time limit') },
-  });
-
-  const open = await call('resume', resume);
-  await waitFor(open.runId, { waiting: true });
-  await client.close();
-  await connect();
-  const after = await call('status', { runId: open.runId });
-  expect(after.status).toBe('interrupted');
-  expect(after.error).toContain('never sent');
-  expect(after).not.toHaveProperty('waiting');
-  expect(existsSync(busy())).toBe(true);
-});
-
-test('rejects a wrong pause before it creates a run', async () => {
-  await restart({ CODEX_RETRY_SECONDS: 'soon' });
-  expect(await failure('resume', { threadId, prompt: 'echo' })).toContain(
-    'CODEX_RETRY_SECONDS must be',
-  );
-  expect((await call('list')).runs).toEqual([]);
-});
-
-const luna = { model: 'gpt-6-luna', effort: 'low' };
-const refusal = 'Error: remote thread already has an active turn\n';
-const started = '{"type":"thread.started","thread_id":"' + threadId + '"}\n';
-
-test('waits only after a refusal that left no trace of a turn', async () => {
-  await restart({ CODEX_RETRY_SECONDS: '0.2' });
-  const resume = { threadId, prompt: 'echo', target: 'cloud' };
-  for (const refused of [
-    { stdout: started },
-    { stdout: '\n' },
-    { stderr: 'x'.repeat(5000) + '\n' + refusal + 'note\n'.repeat(3000) },
-  ]) {
-    writeFileSync(busy(), JSON.stringify(refused));
-    const { runId } = await call('resume', resume);
-    await waitFor(runId, { status: 'running', waiting: true });
-    rmSync(busy());
-    expect(await call('wait', { runId })).toMatchObject({
-      status: 'completed',
-    });
-  }
-  for (const other of [
-    { stderr: refusal + 'Error: quota exceeded\n' },
-    { stderr: refusal, signal: 'SIGTERM' },
-    { stdout: started + '{"type":"turn.started"}\n' },
-    { stdout: started + '{"type":"turn.' },
-    { answer: 'real' },
-  ]) {
-    writeFileSync(busy(), JSON.stringify(other));
-    const { runId } = await call('resume', resume);
-    const run = await call('wait', { runId });
-    expect(run.status, JSON.stringify(other)).toBe('failed');
-    expect(run).not.toHaveProperty('waiting');
-  }
-  rmSync(busy());
-  // Neither a new thread nor a local one waits.
-  const prompt = script({ stderr: refusal, exit: 1 });
-  for (const target of ['cloud', 'local']) {
-    const { runId } = await call('start', { prompt, target });
-    expect((await call('wait', { runId })).status).toBe('failed');
-  }
-  writeFileSync(busy(), '');
-  const fresh = await call('start', { prompt: 'refuse' });
-  expect((await call('wait', { runId: fresh.runId })).status).toBe('failed');
-  const local = await call('resume', { ...resume, target: 'local', ...luna });
-  const { runId } = local;
-  expect((await call('wait', { runId })).status).toBe('failed');
-});
-
-test('never takes the answer of an earlier attempt', async () => {
-  await restart({ CODEX_RETRY_SECONDS: '1' });
-  writeFileSync(busy(), '');
-  const prompt = script({ exit: 0 });
-  const { runId, directory } = await call('resume', {
-    ...{ threadId, prompt, target: 'cloud' },
-  });
-  await waitFor(runId, { waiting: true });
-  writeFileSync(join(String(directory), 'result.md'), 'old');
-  rmSync(busy());
-  expect(await call('wait', { runId })).toMatchObject({
+  const refused = await call('wait', { runId });
+  expect(refused).toMatchObject({
     status: 'failed',
-    error: expect.stringContaining('result.md'),
+    exitCode: 1,
+    error: expect.stringContaining('already has an active turn'),
   });
+  expect(refused).not.toHaveProperty('disconnected');
+  rmSync(busy());
+  const next = await call('resume', { threadId, prompt: 'echo again' });
+  expect(await call('wait', { runId: next.runId })).toMatchObject({
+    status: 'completed',
+  });
+  expect((await call('status', { runId })).status).toBe('failed');
 });
 
-test('drops the note about the wait when the new turn runs', async () => {
-  await restart({ CODEX_RETRY_SECONDS: '0.2' });
-  writeFileSync(busy(), '');
-  const { runId } = await call('resume', {
-    ...{ threadId, target: 'cloud' },
-    prompt: script(say('working'), { hang: true }),
-  });
-  await waitFor(runId, { waiting: true });
-  rmSync(busy());
+test('does not claim a lost connection when the exit code is unknown', async () => {
+  const { client: other, pid } = await peer();
+  const { runId, directory } = await call(
+    'start',
+    { prompt: script(say('Half'), { stderr: lost }, { hang: true }) },
+    other,
+  );
   await vi.waitFor(
     async () => {
       const run = await call('result', { runId });
-      expect(run).toMatchObject({ status: 'running', partial: 'working' });
-      expect(run).not.toHaveProperty('waiting');
-      expect(run).not.toHaveProperty('warning');
+      expect(run).toMatchObject({
+        partial: 'Half',
+        cli: { pid: expect.any(Number) },
+      });
+      const path = join(String(directory), 'stderr.log');
+      expect(readFileSync(path, 'utf8')).toBe(lost);
     },
     { timeout: 60_000 },
   );
-  expect(await call('stop', { runId })).toMatchObject({
-    status: 'stopped',
-    warning: expect.stringContaining('does not confirm'),
-  });
-});
-
-test('finishes a waiting run whose server and process are unknown', async () => {
-  writeFileSync(busy(), '');
-  const { client: other, pid } = await peer();
-  const { runId, directory } = await call(
-    'resume',
-    { threadId, prompt: 'echo', target: 'cloud' },
-    other,
-  );
-  await waitFor(runId, { waiting: true });
+  const { cli } = await call('status', { runId });
   process.kill(pid, 'SIGKILL');
-  const file = join(String(directory), 'run.json');
-  const saved = JSON.parse(readFileSync(file, 'utf8')) as object;
-  // As if the first process had ended before it could be identified.
-  writeFileSync(file, JSON.stringify({ ...saved, cli: undefined }));
+  // Codex still runs, so the run must not end.
   await waitFor(runId, {
-    status: 'interrupted',
-    error: expect.stringContaining('never sent'),
+    status: 'running',
+    warning: expect.stringContaining('still works'),
   });
-  const after = JSON.parse(readFileSync(file, 'utf8')) as object;
-  expect(after).toMatchObject({ status: 'interrupted' });
-  expect(after).not.toHaveProperty('waiting');
-  expect(after).not.toHaveProperty('warning');
-});
-
-test('cancels the time limit when the wait is stopped', async () => {
-  writeFileSync(busy(), '');
-  vi.stubEnv('CODEX_BIN', resolve('test/fake-codex.mjs'));
-  vi.stubEnv('CODEX_CWD', root);
-  vi.stubEnv('CODEX_CLOUD_DIR', join(root, 'runs'));
-  const set = vi.spyOn(globalThis, 'setTimeout');
-  const clear = vi.spyOn(globalThis, 'clearTimeout');
-  const log = vi.fn();
-  const logger = { info: log, warn: log, error: log, debug: log };
-  const runs = new RunService(logger, new ModelService());
-  try {
-    const { runId } = await runs.resume({
-      ...{ threadId, prompt: 'echo', target: 'cloud', maxMinutes: 77 },
-    });
-    await waitFor(runId, { waiting: true });
-    const index = set.mock.calls.findIndex(([, ms]) => ms === 77 * 60_000);
-    const timer: unknown = set.mock.results[index]?.value;
-    expect(timer).toBeDefined();
-    await runs.stop(runId);
-    expect(clear.mock.calls.map(([first]) => first)).toContain(timer);
-  } finally {
-    await runs.close();
-    vi.restoreAllMocks();
-    vi.unstubAllEnvs();
-  }
+  process.kill((cli as { pid: number }).pid, 'SIGKILL');
+  await waitFor(runId, { status: 'interrupted' });
+  expect(await call('status', { runId })).not.toHaveProperty('disconnected');
 });
