@@ -44,7 +44,14 @@ export interface ResumeRequest extends Omit<StartRequest, 'env'> {
 
 type Options = Pick<
   Run,
-  'target' | 'threadId' | 'env' | 'cwd' | 'model' | 'effort' | 'sandbox'
+  | 'target'
+  | 'threadId'
+  | 'env'
+  | 'cwd'
+  | 'model'
+  | 'effort'
+  | 'sandbox'
+  | 'addedToPrompt'
 >;
 
 function cliArguments(directory: string, options: Options): string[] {
@@ -102,6 +109,12 @@ function checkDirectory(path: string): void {
     throw new Error('cwd is not an existing directory: ' + path);
 }
 
+/**
+ * Codex starts a thread before its saved environment is ready, in the parent
+ * directory of the repositories. Some models give up or report no files.
+ */
+const environmentNote = `Note from codex-cloud-mcp: the cloud environment may still be starting. If it is reported as starting, pending or unavailable, wait and check again for up to two minutes before you give up. Repositories may be in subdirectories of the first working directory, so locate the one you need before you begin. If the environment is still not ready, stop and say so and do not guess the answer.`;
+
 const interrupted: Record<Target, string> = {
   cloud: 'Check Codex Cloud before retrying.',
   local:
@@ -131,7 +144,13 @@ export class RunService {
     const cwd = request.cwd ?? defaultCwd();
     checkDirectory(cwd);
     if (request.model) await this.models.check(request.model, request.effort);
-    return this.run(prompt, { ...request, target, cwd });
+    return this.run(prompt, {
+      ...request,
+      target,
+      cwd,
+      // Goes last, so the task still opens the thread in the Codex app.
+      addedToPrompt: request.env ? environmentNote : undefined,
+    });
   }
 
   /** Continues where the thread lives. The history knows that for own runs. */
@@ -274,7 +293,13 @@ export class RunService {
       }
     });
     // The CLI may close stdin early on authentication or argument errors.
-    child.stdin?.on('error', () => {}).end(prompt);
+    child.stdin
+      ?.on('error', () => {})
+      .end(
+        options.addedToPrompt
+          ? `${prompt}\n\n${options.addedToPrompt}`
+          : prompt,
+      );
     return run;
   }
 

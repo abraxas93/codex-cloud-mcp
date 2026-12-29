@@ -16,7 +16,12 @@ const localArgs = (sandbox: string, cwd: string): string[] => [
 async function commandOf(
   name: string,
   args: Record<string, unknown>,
-): Promise<{ run: Record<string, unknown>; cwd: string; args: string[] }> {
+): Promise<{
+  run: Record<string, unknown>;
+  cwd: string;
+  input: string;
+  args: string[];
+}> {
   const { runId } = await call(name, args);
   await waitFor(runId, { status: 'completed' });
   const { result, ...run } = await call('result', { runId });
@@ -220,6 +225,22 @@ test('records the known model of a cloud thread without sending it', async () =>
   expect(next.run).toMatchObject(luna);
   expect(next.args).not.toContain('--model');
   expect(next.args).not.toContain('--effort');
+});
+
+test('asks Codex to wait only for a saved environment and says so', async () => {
+  const first = await commandOf('start', { prompt: 'echo', env: 'env_1' });
+  const { addedToPrompt, threadId } = first.run;
+  expect(addedToPrompt).toContain('may still be starting');
+  expect(first.input).toBe('echo\n\n' + addedToPrompt);
+  for (const [name, args] of [
+    ['start', {}],
+    ['start', { target: 'local' }],
+    ['resume', { threadId }],
+  ] as const) {
+    const { run, input } = await commandOf(name, { prompt: 'echo', ...args });
+    expect(input).toBe('echo');
+    expect(run).not.toHaveProperty('addedToPrompt');
+  }
 });
 
 test('warns about an unavailable cloud environment but not about answers that mention it', async () => {

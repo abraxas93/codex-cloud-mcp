@@ -13,7 +13,9 @@ if (args[0] === 'app-server') {
   await serveAppServer();
   process.exit();
 }
-const prompt = readFileSync(0, 'utf8');
+const input = readFileSync(0, 'utf8');
+// The server adds a note to prompts for a saved environment.
+const [prompt] = input.split('\n\nNote from codex-cloud-mcp:');
 const output = args[args.indexOf('-o') + 1];
 const resume = prompt === 'continue';
 if (prompt.startsWith('echo')) {
@@ -25,6 +27,7 @@ if (prompt.startsWith('echo')) {
     output,
     JSON.stringify({
       cwd: process.cwd(),
+      input,
       args: args.map((arg) => (arg === output ? 'OUTPUT' : arg)),
     }),
   );

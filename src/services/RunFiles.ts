@@ -31,6 +31,8 @@ export interface Run {
   model?: string;
   effort?: string;
   sandbox?: Sandbox;
+  /** Text that the server sent after the caller's prompt. */
+  addedToPrompt?: string;
   startedAt: string;
   finishedAt?: string;
   status: 'running' | 'completed' | 'failed' | 'interrupted';
