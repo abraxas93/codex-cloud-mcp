@@ -413,6 +413,45 @@ test('ignores quoted examples and leaves missing test evidence unknown', async (
   });
 });
 
+test('ignores the punctuation after a report in a sentence', async () => {
+  const cases: [string, object[], object][] = [
+    ['Done. TEST: not run.', [], { testSummary: 'claimed_not_run', tests: [] }],
+    ...['python3 test_calc.py.', '`python3 test_calc.py`. All good.'].map(
+      (claim): [string, object[], object] => [
+        'Done. TEST: passed ' + claim,
+        [command('python3 test_calc.py', 0)],
+        {
+          testSummary: 'detected',
+          tests: [
+            {
+              command: 'python3 test_calc.py',
+              status: 'passed',
+              evidence: 'exit_code',
+              exitCode: 0,
+            },
+          ],
+        },
+      ],
+    ),
+    // These dots belong to the command.
+    ...['eslint .', 'go test ./...'].map(
+      (claim): [string, object[], object] => [
+        'TEST: passed ' + claim,
+        [],
+        {
+          testSummary: 'detected',
+          tests: [{ command: claim, status: 'passed', evidence: 'claimed' }],
+        },
+      ],
+    ),
+  ];
+  for (const [answer, steps, expected] of cases) {
+    const { runId } = await write(script(...steps, { answer }));
+    const { outcome } = await call('wait', { runId });
+    expect(outcome, answer).toMatchObject(expected);
+  }
+});
+
 test('distinguishes an explicit no-test claim and prefers detected commands', async () => {
   const answer = 'No changes.\nTEST: not run';
   const empty = await write(script({ answer }));

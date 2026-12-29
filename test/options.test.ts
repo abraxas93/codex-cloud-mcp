@@ -268,6 +268,82 @@ test.each(['local', 'cloud'])(
   },
 );
 
+test.each([
+  { effort: 'bogus' },
+  { model: 'gpt-6.1-sol' },
+  { model: 'gpt-6.1-sol', effort: 'high' },
+])(
+  'returns to the settings before a local turn that Codex recorded and failed: %o',
+  async (override) => {
+    const original = { model: 'gpt-6-luna', effort: 'low' };
+    const { run } = await commandOf('start', {
+      target: 'local',
+      prompt: 'echo',
+      ...original,
+    });
+    const { threadId } = run;
+    const fail = async (options: object): Promise<void> => {
+      const { runId } = await call('resume', {
+        threadId,
+        prompt: 'reject after turn started',
+        ...options,
+      });
+      await waitFor(runId, { status: 'failed' });
+    };
+    // The second failure must not take the settings of the first one.
+    await fail(override);
+    await fail(override);
+    const thread = JSON.parse(readFileSync(join(root, 'thread.json'), 'utf8'));
+    expect(thread).toMatchObject({
+      model: override.model ?? original.model,
+      reasoningEffort: override.effort ?? original.effort,
+    });
+    const retry = await commandOf('resume', { threadId, prompt: 'echo' });
+    expect(retry.run).toMatchObject(original);
+    expect(usedModel(retry.args)).toEqual([
+      '--model',
+      original.model,
+      '--effort',
+      original.effort,
+    ]);
+  },
+);
+
+test('keeps settings that were chosen outside of MCP around a failed resume', async () => {
+  const { run } = await commandOf('start', {
+    target: 'local',
+    prompt: 'echo',
+    model: 'gpt-6-luna',
+    effort: 'low',
+  });
+  const { threadId } = run;
+  const path = join(root, 'thread.json');
+  const outside = { model: 'gpt-6.1-sol', reasoningEffort: 'high' };
+  const expected = ['--model', 'gpt-6.1-sol', '--effort', 'high'];
+  const fail = async (options: object): Promise<void> => {
+    const { runId } = await call('resume', {
+      threadId,
+      prompt: 'reject after turn started',
+      ...options,
+    });
+    await waitFor(runId, { status: 'failed' });
+  };
+
+  writeFileSync(path, JSON.stringify(outside));
+  await fail({ effort: 'bogus' });
+  const before = await commandOf('resume', { threadId, prompt: 'echo' });
+  expect(usedModel(before.args)).toEqual(expected);
+
+  await commandOf('resume', {
+    ...{ threadId, prompt: 'echo', model: 'gpt-6-luna', effort: 'low' },
+  });
+  await fail({ effort: 'bogus' });
+  const updatedAt = Math.floor(Date.now() / 1000) + 60;
+  writeFileSync(path, JSON.stringify({ ...outside, updatedAt }));
+  const after = await commandOf('resume', { threadId, prompt: 'echo' });
+  expect(usedModel(after.args)).toEqual(expected);
+});
+
 test('fills only missing settings from compatible local history', async () => {
   const model = 'gpt-6-luna';
   const { run } = await commandOf('start', {

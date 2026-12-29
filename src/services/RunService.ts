@@ -83,6 +83,7 @@ type Options = Pick<
   | 'cwd'
   | 'model'
   | 'effort'
+  | 'previousSettings'
   | 'sandbox'
   | 'worktree'
   | 'task'
@@ -324,7 +325,7 @@ export class RunService {
     const cwd = request.cwd ?? known?.cwd;
     if (cwd) checkDirectory(cwd);
     if (request.model) await this.models.check(request.model, request.effort);
-    const settings = await this.localSettings(request, answered[0]);
+    const settings = await this.localSettings(request, known, answered[0]);
     this.limits.checkModel(settings.model);
     // A thread keeps its branch, unless it now has to work somewhere else.
     const previous = history.find((run) => run.worktree)?.worktree;
@@ -365,20 +366,45 @@ export class RunService {
   /**
    * `codex exec resume` falls back to the default model of config.toml, not to
    * the model of the thread. So a local resume always names the model.
+   * Codex reports the settings of the last turn, also if the API rejected it.
    */
   private async localSettings(
     { threadId, model, effort }: Omit<ResumeRequest, 'prompt'>,
+    latest?: Run,
     known?: Run,
-  ): Promise<ThreadSettings> {
-    if (model && effort) return { model, effort };
+  ): Promise<Pick<Run, 'model' | 'effort' | 'previousSettings'>> {
+    const rejected =
+      latest?.status === 'failed' ? latest.previousSettings : undefined;
+    if (model && effort) {
+      // No need to ask Codex. The history is enough to undo a failure.
+      const source = latest?.model ? latest : known;
+      const previousSettings =
+        rejected ??
+        (source?.model
+          ? { model: source.model, effort: source.effort }
+          : undefined);
+      return { model, effort, previousSettings };
+    }
     let saved: ThreadSettings = {};
     try {
-      saved = await this.models.ofThread(threadId);
+      const { updatedAt, ...current } = await this.models.ofThread(threadId);
+      saved = current;
+      // A later turn outside of this server has settings of its own.
+      if (
+        rejected &&
+        !(
+          updatedAt !== undefined &&
+          latest?.finishedAt &&
+          updatedAt * 1000 > Date.parse(latest.finishedAt)
+        )
+      )
+        saved = rejected;
     } catch (error) {
       this.logger.warn('Cannot read thread settings', {
         threadId,
         error: String(error),
       });
+      if (rejected) saved = rejected;
     }
     const previous = saved.model ?? known?.model;
     const selected = model ?? previous;
@@ -386,19 +412,21 @@ export class RunService {
       throw new Error(
         'Cannot tell which model this thread used. Pass model to resume it',
       );
-    if (effort) return { model: selected, effort };
     // Codex can report either field independently. Only fill in a missing
     // effort from history when the previous model still matches.
     const inherited =
       saved.effort ?? (previous === known?.model ? known?.effort : undefined);
+    const previousSettings =
+      model || effort ? { model: previous, effort: inherited } : undefined;
+    if (effort) return { model: selected, effort, previousSettings };
     const effortModel = saved.effort ? saved.model : known?.model;
     if (
       inherited &&
       (model || selected !== effortModel) &&
       !(await this.models.supports(selected, inherited))
     )
-      return { model: selected };
-    return { model: selected, effort: inherited };
+      return { model: selected, previousSettings };
+    return { model: selected, effort: inherited, previousSettings };
   }
 
   private async reuse(runId: string): Promise<Submitted> {

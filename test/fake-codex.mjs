@@ -20,6 +20,18 @@ for await (const chunk of process.stdin.setEncoding('utf8')) input += chunk;
 // The server adds a note to prompts for a saved environment.
 const [prompt] = input.split('\n\nNote from codex-cloud-mcp:');
 if (prompt === 'reject before turn') process.exit(1);
+if (prompt === 'reject after turn started') {
+  // Like the CLI when the API rejects a turn: its settings stay in the thread.
+  writeFileSync(
+    join(process.env.CODEX_CWD, 'thread.json'),
+    JSON.stringify({
+      model: args[args.indexOf('--model') + 1],
+      reasoningEffort: args[args.indexOf('--effort') + 1],
+      updatedAt: Math.floor(Date.now() / 1000),
+    }),
+  );
+  process.exit(1);
+}
 const output = args[args.indexOf('-o') + 1];
 const resume = prompt === 'continue';
 if (prompt.startsWith('echo')) {
