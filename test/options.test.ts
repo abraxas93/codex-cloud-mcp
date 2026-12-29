@@ -456,19 +456,43 @@ test('records the known model of a cloud thread without sending it', async () =>
 
 test('asks Codex to wait only for a saved environment and says so', async () => {
   const first = await commandOf('start', { prompt: 'echo', env: 'env_1' });
-  const { addedToPrompt, threadId } = first.run;
+  const { addedToPrompt } = first.run;
   expect(addedToPrompt).toContain('may still be starting');
   expect(first.input).toBe('echo\n\n' + addedToPrompt);
   for (const [name, args] of [
     ['start', {}],
     ['start', { target: 'local' }],
-    ['resume', { threadId }],
   ] as const) {
     const { run, input } = await commandOf(name, { prompt: 'echo', ...args });
     expect(input).toBe('echo');
     expect(run).not.toHaveProperty('addedToPrompt');
   }
 });
+
+test('asks Codex to wait again when a thread with a saved environment goes on', async () => {
+  const { run } = await commandOf('start', { prompt: 'echo', env: 'env_1' });
+  const { addedToPrompt, threadId } = run;
+  // The environment can be off again, also after an earlier resume.
+  for (let i = 0; i < 2; i++) {
+    const next = await commandOf('resume', { prompt: 'echo', threadId });
+    expect(next.run).toMatchObject({ addedToPrompt });
+    expect(next.input).toBe('echo\n\n' + addedToPrompt);
+    expect(next.args).not.toContain('--env');
+  }
+});
+
+test.each(['cloud', 'local'] as const)(
+  'resumes a %s thread without a saved environment with an unchanged prompt',
+  async (target) => {
+    const { run } = await commandOf('start', { prompt: 'echo', target });
+    const next = await commandOf('resume', {
+      prompt: 'echo',
+      threadId: run.threadId,
+    });
+    expect(next.input).toBe('echo');
+    expect(next.run).not.toHaveProperty('addedToPrompt');
+  },
+);
 
 test('warns about an unavailable cloud environment but not about answers that mention it', async () => {
   const sentence =

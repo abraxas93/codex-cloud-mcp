@@ -221,11 +221,36 @@ function unwrap(command: string): string {
   return script;
 }
 
-/** Splits a script at control operators outside quotes. */
+/** `<<WORD` or `<<-WORD`, where quotes around the word are optional. */
+const hereDocument = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([\w.-]+))/y;
+const shell = /^(\S*\/)?(ba|da|k|z)?sh(?!\S)/;
+
+/** The index after the text of a here-document, or `from` if it has no end. */
+function skipText(
+  script: string,
+  from: number,
+  { word, tabs }: { word: string; tabs: boolean },
+): number {
+  for (let start = from; start < script.length;) {
+    const next = script.indexOf('\n', start);
+    const end = next < 0 ? script.length : next;
+    const line = script.slice(start, end);
+    if ((tabs ? line.replace(/^\t+/, '') : line) === word)
+      return Math.min(end + 1, script.length);
+    start = end + 1;
+  }
+  return from;
+}
+
+/**
+ * Splits a script at control operators outside quotes. The text of a
+ * here-document is data and is left out, unless a shell runs it.
+ */
 function split(script: string): { text: string; after: string }[] {
   const parts: { text: string; after: string }[] = [];
   let text = '';
   let quote = '';
+  let documents: { word: string; tabs: boolean }[] = [];
   const end = (after: string): void => {
     if (text.trim()) parts.push({ text: text.trim(), after });
     text = '';
@@ -240,12 +265,33 @@ function split(script: string): { text: string; after: string }[] {
     else if (char === '"' || char === "'") {
       quote = char;
       text += char;
+    } else if (script.startsWith('<<<', i)) {
+      text += '<<<';
+      i += 2;
+    } else if (pair === '<<') {
+      hereDocument.lastIndex = i;
+      const match = hereDocument.exec(script);
+      if (match && !shell.test(text.trim().replace(prefix, '')))
+        documents.push({
+          word: (match[2] ?? match[3] ?? match[4])!,
+          tabs: match[1] === '-',
+        });
+      const operator = match?.[0] ?? pair;
+      text += operator;
+      i += operator.length - 1;
     } else if (pair === '&&' || pair === '||') {
       end(pair);
       i++;
     } else if (char === '&' && (/[<>]$/.test(text) || script[i + 1] === '>'))
       text += char; // A redirection such as 2>&1.
-    else if ('|;&\n'.includes(char)) end(char === '\n' ? ';' : char);
+    else if (char === '\n') {
+      end(';');
+      // The texts start on the next line, in the order of their operators.
+      let next = i + 1;
+      for (const document of documents) next = skipText(script, next, document);
+      documents = [];
+      i = next - 1;
+    } else if ('|;&'.includes(char)) end(char);
     else text += char;
   }
   end('');
