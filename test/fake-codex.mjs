@@ -8,12 +8,12 @@ import { createInterface } from 'node:readline';
 import { setTimeout } from 'node:timers/promises';
 
 const args = process.argv.slice(2);
+const threadId = '01900000-0000-7000-8000-000000000001';
 if (args[0] === 'app-server') {
   await serveAppServer();
   process.exit();
 }
 const prompt = readFileSync(0, 'utf8');
-const threadId = '01900000-0000-7000-8000-000000000001';
 const output = args[args.indexOf('-o') + 1];
 const resume = prompt === 'continue';
 if (prompt.startsWith('echo')) {
@@ -28,6 +28,35 @@ if (prompt.startsWith('echo')) {
       args: args.map((arg) => (arg === output ? 'OUTPUT' : arg)),
     }),
   );
+  // Like the CLI, stores the settings of the last local turn and falls back to
+  // the configured default instead of the previous turn.
+  // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
+  const option = (name, fallback) =>
+    args.includes(name) ? args[args.indexOf(name) + 1] : fallback;
+  if (!args.includes('--cloud'))
+    writeFileSync(
+      join(process.env.CODEX_CWD, 'thread.json'),
+      JSON.stringify({
+        model: option('--model', 'gpt-6.1-sol'),
+        reasoningEffort: option('--effort', 'high'),
+      }),
+    );
+  process.exit();
+}
+if (prompt.startsWith('say ')) {
+  // Codex Cloud reports an unavailable environment as a normal answer.
+  const texts = prompt.slice(4).split('|');
+  const events = [
+    { type: 'thread.started', thread_id: threadId },
+    { type: 'turn.started' },
+    ...texts.map((text) => ({
+      type: 'item.completed',
+      item: { type: 'agent_message', text },
+    })),
+    { type: 'turn.completed' },
+  ];
+  process.stdout.write(events.map((e) => JSON.stringify(e) + '\n').join(''));
+  writeFileSync(output, texts.at(-1));
   process.exit();
 }
 assert.equal(process.cwd(), process.env.CODEX_CWD);
@@ -64,7 +93,7 @@ if (prompt === 'fail') {
   process.stdout.write('{"type":"turn.completed"}\n');
 }
 
-// Answers login and model requests like `codex app-server`. A `login` file in the
+// Answers login, model and thread requests like `codex app-server`. A `login` file in the
 // working directory overrides the reported status.
 /* eslint-disable @typescript-eslint/explicit-function-return-type */
 async function serveAppServer() {
@@ -97,6 +126,15 @@ async function serveAppServer() {
       const data = [model('gpt-6-luna'), model('gpt-6.1-sol')];
       data.push(model('internal', true));
       send({ id, result: { data, nextCursor: null } });
+    } else if (method === 'thread/read') {
+      assert.deepEqual(received, ['initialize', 'initialized', method]);
+      assert.deepEqual(params, { threadId });
+      if (existsSync('thread.json')) {
+        // Long enough for a poll to arrive before the answer.
+        await setTimeout(200);
+        const thread = JSON.parse(readFileSync('thread.json', 'utf8'));
+        send({ id, result: { thread: { id: threadId, ...thread } } });
+      } else send({ id, error: { message: 'thread not loaded' } });
     } else if (method === 'getAuthStatus') {
       assert.deepEqual(received, ['initialize', 'initialized', method]);
       assert.deepEqual(params, { includeToken: true, refreshToken: false });

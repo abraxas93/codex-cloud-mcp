@@ -36,6 +36,7 @@ export interface Run {
   status: 'running' | 'completed' | 'failed' | 'interrupted';
   exitCode?: number | null;
   error?: string;
+  warning?: string;
   ownerPid: number;
 }
 
@@ -129,6 +130,35 @@ export function page(
     }
     return { events, nextOffset: offset + pos, hasMore: offset + pos < size };
   });
+}
+
+/**
+ * Codex Cloud can answer that the environment is unavailable and still end the
+ * turn as a success: same events, exit code 0, empty stderr. Only the text
+ * differs, so this is a hint for the caller and never a failed status.
+ */
+export function environmentWarning(directory: string): string | undefined {
+  try {
+    const { events, hasMore } = page(directory, 0, 10, false);
+    const items = events
+      .map(
+        (event) => (event as { item?: { type?: string; text?: string } }).item,
+      )
+      .filter((item) => item !== undefined);
+    const text = items[0]?.text;
+    if (
+      !hasMore &&
+      items.length === 1 &&
+      items[0]?.type === 'agent_message' &&
+      typeof text === 'string' &&
+      text.length <= 200 &&
+      /\bselected environment is unavailable\b/i.test(text)
+    )
+      return 'The answer says that the cloud environment was unavailable, so the task may not have run. Codex reported no error. This is a guess from the answer text: read the result.';
+  } catch {
+    // A hint must not affect how the run is saved.
+  }
+  return undefined;
 }
 
 export function findThread(run: Run): void {

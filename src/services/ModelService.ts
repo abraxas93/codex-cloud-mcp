@@ -24,6 +24,19 @@ const listSchema = z.object({
   ),
 });
 
+// `model` is null when Codex has no record. Older CLIs omit both fields.
+const threadSchema = z.object({
+  thread: z.object({
+    model: z.string().nullish(),
+    reasoningEffort: z.string().nullish(),
+  }),
+});
+
+export interface ThreadSettings {
+  model?: string;
+  effort?: string;
+}
+
 export class ModelService {
   /** Models that the Codex model picker shows for the current login. */
   async list(): Promise<{ models: CodexModel[] }> {
@@ -44,6 +57,28 @@ export class ModelService {
           defaultEffort: entry.defaultReasoningEffort,
         })),
     };
+  }
+
+  /**
+   * Model and effort of the latest turn in a local thread. Codex stores them
+   * itself, so this also covers threads that this server knows nothing about.
+   */
+  async ofThread(threadId: string): Promise<ThreadSettings> {
+    const result = await askAppServer('thread settings', 'thread/read', {
+      threadId,
+    });
+    const parsed = threadSchema.safeParse(result);
+    if (!parsed.success)
+      throw new Error('Codex app-server returned an unknown thread format');
+    const { model, reasoningEffort } = parsed.data.thread;
+    return { model: model ?? undefined, effort: reasoningEffort ?? undefined };
+  }
+
+  async supports(id: string, effort: string): Promise<boolean> {
+    const { models } = await this.list();
+    return models.some(
+      (entry) => entry.id === id && entry.efforts.includes(effort),
+    );
   }
 
   /** Fails before a run exists, so a typo cannot leave a failed run behind. */
