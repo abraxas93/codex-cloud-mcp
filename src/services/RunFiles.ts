@@ -69,6 +69,10 @@ export interface Run {
   exitCode?: number | null;
   error?: string;
   warning?: string;
+  /** The cloud stream broke off after the turn started. */
+  disconnected?: true;
+  /** The cloud thread is busy, so no Codex process runs at the moment. */
+  waiting?: true;
   /** What Codex asked before it ended its turn with `needs_input`. */
   question?: string;
   worktree?: Worktree;
@@ -154,6 +158,22 @@ export function diagnostic(directory: string): string {
     readSync(fd, buf, 0, buf.length, size - buf.length);
     return buf.toString().trim();
   });
+}
+
+/**
+ * Seen with CLI 0.180.0: the CLI gives up when the stream breaks, but the turn
+ * goes on in the cloud. Only stderr tells this from a real failure.
+ */
+export function disconnected(directory: string): boolean {
+  return /stream disconnected|cloud stream ended/i.test(diagnostic(directory));
+}
+
+/** The CLI refused to send the prompt, so nothing reached the thread. */
+export function threadIsBusy(directory: string): boolean {
+  return (
+    lstatSync(join(directory, 'events.jsonl')).size === 0 &&
+    /thread already has an active turn/i.test(diagnostic(directory))
+  );
 }
 
 interface Page {

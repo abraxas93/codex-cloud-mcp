@@ -21,7 +21,7 @@ export type TestSummary = 'detected' | 'claimed_not_run' | 'unknown';
 export interface Report {
   testSummary: TestSummary;
   /** How the turn ended, if the CLI reported it. */
-  turn?: 'completed' | 'failed';
+  turn?: 'started' | 'completed' | 'failed';
   error?: string;
   /** Set when Codex ended its turn with a question. */
   question?: string;
@@ -46,6 +46,7 @@ export async function readReport(directory: string): Promise<Report> {
   for await (const text of lines) {
     // A CLI that was stopped can leave an incomplete last line.
     const event = parseObject(text);
+    if (event?.type === 'turn.started') report.turn = 'started';
     if (event?.type === 'turn.completed') report.turn = 'completed';
     if (event?.type === 'turn.failed') {
       report.turn = 'failed';
@@ -105,6 +106,28 @@ export async function readReport(directory: string): Promise<Report> {
   if (tests.size) report.testSummary = 'detected';
   report.tests = [...tests.values()].slice(-100);
   return report;
+}
+
+const maxProgress = 200_000;
+
+/** What Codex wrote so far, for runs that end without a final answer. */
+export async function progressOf(directory: string): Promise<string> {
+  const messages: string[] = [];
+  const lines = createInterface({
+    input: createReadStream(join(directory, 'events.jsonl')),
+  });
+  for await (const text of lines) {
+    const event = parseObject(text);
+    const item = event?.item as Record<string, unknown> | undefined;
+    if (
+      event?.type === 'item.completed' &&
+      item?.type === 'agent_message' &&
+      typeof item.text === 'string'
+    )
+      messages.push(item.text);
+  }
+  // The newest messages matter most.
+  return messages.join('\n\n').slice(-maxProgress);
 }
 
 /** The command in a claim, without the punctuation of the sentence. */

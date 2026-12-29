@@ -1,6 +1,6 @@
 {
   "name": "codex-cloud-mcp",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "private": true,
   "description": "Local stdio MCP server for Codex Cloud and local Codex CLI tasks",
   "license": "ISC",

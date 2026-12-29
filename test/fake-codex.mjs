@@ -19,6 +19,13 @@ let input = '';
 for await (const chunk of process.stdin.setEncoding('utf8')) input += chunk;
 // The server adds a note to prompts for a saved environment.
 const [prompt] = input.split('\n\nNote from codex-cloud-mcp:');
+if (
+  args.includes('resume') &&
+  existsSync(join(process.env.CODEX_CWD, 'busy'))
+) {
+  process.stderr.write('Error: remote thread already has an active turn\n');
+  process.exit(1);
+}
 if (prompt === 'reject before turn') process.exit(1);
 if (prompt === 'reject after turn started') {
   // Like the CLI when the API rejects a turn: its settings stay in the thread.
@@ -83,6 +90,7 @@ if (prompt.startsWith('script ')) {
       writeFileSync(step.spawn, String(child.pid));
     }
     if (step.event) send(step.event);
+    if (step.stderr) process.stderr.write(step.stderr);
     if (step.answer) writeFileSync(output, step.answer);
     if (step.hang)
       await new Promise((done) => globalThis.setTimeout(done, 60_000));

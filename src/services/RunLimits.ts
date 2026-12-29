@@ -39,6 +39,16 @@ export class RunLimits {
     return requested ?? limit;
   }
 
+  /** Pause between two attempts to reach a busy cloud thread. */
+  get retryMs(): number {
+    const seconds = Number(this.env.CODEX_RETRY_SECONDS?.trim() || 30);
+    if (!(seconds > 0 && seconds <= 3600))
+      throw new Error(
+        'CODEX_RETRY_SECONDS must be a positive number up to 3600',
+      );
+    return seconds * 1000;
+  }
+
   checkModel(model: string | undefined): void {
     if (!this.models) return;
     const allowed = `Allowed models: ${this.models.join(', ')}`;

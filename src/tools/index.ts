@@ -125,7 +125,7 @@ export function registerTools(
     'resume',
     {
       description:
-        'Send another prompt to a Codex thread after its previous turn finishes. Creates a new run. May consume quota. The thread keeps its model and effort. If it was started here with env, the note about waiting for the environment is added again, see addedToPrompt.',
+        'Send another prompt to a Codex thread after its previous turn finishes. If a cloud thread is still busy, the run waits for that turn and `warning` says so. The wait counts toward maxMinutes and occupies a run slot. Creates a new run. May consume quota. The thread keeps its model and effort. If it was started here with env, the note about waiting for the environment is added again, see addedToPrompt.',
       inputSchema: z.strictObject({
         prompt,
         threadId: z.uuid(),
@@ -223,7 +223,7 @@ export function registerTools(
     'status',
     {
       description:
-        'Check a run and get its threadId once available. status is running, completed, needs_input (Codex ended with the question in `question`; answer with resume), failed, stopped or interrupted (the server lost the run). A finished run has `outcome`: tests, and for workspace-write the branch, commit and files from Git. Trust a test only if its evidence is exit_code. testSummary is detected, claimed_not_run (Codex says it ran no checks), or unknown. Empty tests alone prove nothing. A finished local run names its model and effort when known. A cloud run names them only if they were passed to start or resume. If `warning` is present, read the result before you rely on completed. No `warning` does not prove that the cloud environment was available.',
+        'Check a run and get its threadId once available. status is running, completed, needs_input (Codex ended with the question in `question`; answer with resume), failed, stopped or interrupted (the server lost the run). With `disconnected: true` the cloud connection was lost and Codex may still be working: read `partial` with result, then resume the thread and ask for the final answer. A finished run has `outcome`: tests, and for workspace-write the branch, commit and files from Git. Trust a test only if its evidence is exit_code. testSummary is detected, claimed_not_run (Codex says it ran no checks), or unknown. Empty tests alone prove nothing. A finished local run names its model and effort when known. A cloud run names them only if they were passed to start or resume. If `warning` is present, read the result before you rely on completed. No `warning` does not prove that the cloud environment was available.',
       inputSchema: run,
       annotations: readOnly,
     },
@@ -271,7 +271,7 @@ export function registerTools(
     'result',
     {
       description:
-        'Get the exact final Markdown message for a run that is completed or needs input, or null with status and any error.',
+        'Get the exact final Markdown message for a run that is completed or needs input, or null with status and any error. Without a final answer, `partial` holds the messages that Codex wrote so far. They are progress notes, not a result.',
       inputSchema: run,
       annotations: readOnly,
     },

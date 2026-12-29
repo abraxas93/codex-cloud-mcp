@@ -19,7 +19,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Logger } from '../logger.js';
 import type { ModelService, ThreadSettings } from './ModelService.js';
-import { readReport, writeInstructions } from './Outcome.js';
+import { progressOf, readReport, writeInstructions } from './Outcome.js';
 import {
   identify,
   isRunning,
@@ -29,6 +29,7 @@ import {
 } from './Processes.js';
 import {
   diagnostic,
+  disconnected,
   ensureDirectory,
   environmentWarning,
   findThread,
@@ -38,6 +39,7 @@ import {
   save,
   stopRequest,
   textFile,
+  threadIsBusy,
   type Run,
   type Sandbox,
   type Target,
@@ -134,7 +136,11 @@ function cliArguments(directory: string, options: Options): string[] {
   return args;
 }
 
-function launch(directory: string, options: Options): ChildProcess {
+function launch(
+  directory: string,
+  options: Options,
+  again = false,
+): ChildProcess {
   // Child stdout/stderr go directly to disk, separate from the MCP transport.
   const streams: number[] = [];
   const env = { ...process.env };
@@ -144,7 +150,7 @@ function launch(directory: string, options: Options): ChildProcess {
   }
   try {
     for (const file of ['events.jsonl', 'stderr.log']) {
-      streams.push(openSync(join(directory, file), 'wx', 0o600));
+      streams.push(openSync(join(directory, file), again ? 'w' : 'wx', 0o600));
     }
     return spawn(
       process.env.CODEX_BIN || 'codex',
@@ -219,6 +225,15 @@ function acquire(path: string): boolean {
  */
 const environmentNote = `Note from codex-cloud-mcp: the cloud environment may still be starting. If it is reported as starting, pending or unavailable, wait and check again for up to two minutes before you give up. Repositories may be in subdirectories of the first working directory, so locate the one you need before you begin. If the environment is still not ready, stop and say so and do not guess the answer.`;
 
+const lostConnection =
+  'The connection to Codex Cloud was lost, but Codex may still be working there. Its messages so far are in `partial` of result. Call resume with this threadId and ask for the full final answer: the prompt is delivered when the current turn ends.';
+
+const threadBusy =
+  'Codex still works on the previous turn of this thread. The prompt is sent again until that turn ends. This wait counts toward maxMinutes.';
+
+const neverSent =
+  'The prompt was never sent, because the thread was still busy. Its previous turn was not stopped.';
+
 const interrupted: Record<Target, string> = {
   cloud: 'Check Codex Cloud before retrying.',
   local:
@@ -236,6 +251,8 @@ export class RunService {
   private readonly active = new Map<string, ChildProcess>();
   // Runs that ended, but whose Git state and model are still being recorded.
   private readonly settling = new Map<string, Promise<void>>();
+  // Runs between two attempts to reach a busy cloud thread.
+  private readonly pausing = new Set<Promise<void>>();
   private readonly registry: RunRegistry;
   private closing = false;
   private self?: ProcessId;
@@ -315,11 +332,17 @@ export class RunService {
     checkBranchOptions(request);
     if (target === 'cloud') {
       // The cloud keeps both settings itself. Record them without sending them.
+      // A turn that lost its connection had started, so its settings count.
+      const accepted = history.filter(
+        (run) => hasAnswer(run) || run.disconnected,
+      );
       const inherited = {
-        model: answered.find((run) => run.model)?.model,
-        effort: answered.find((run) => run.effort)?.effort,
+        model: accepted.find((run) => run.model)?.model,
+        effort: accepted.find((run) => run.effort)?.effort,
       };
       this.limits.checkModel(inherited.model);
+      // A typo in the setting must fail here and not in the middle of a run.
+      void this.limits.retryMs;
       // Codex may have to start the environment again, for example after a stop.
       const addedToPrompt = history.some((run) => run.env)
         ? environmentNote
@@ -512,36 +535,29 @@ export class RunService {
       );
     }
 
-    child.on('error', (error) => {
-      run.error = error.message;
-    });
     const cancelLimit = this.limitTime(run);
-    child.once('close', (code, signal) => {
-      cancelLimit();
-      const finished = this.finish(run, { code, signal })
-        // After a failure here, the next status request tries again.
-        .finally(() => {
-          this.active.delete(runId);
-          this.registry.release(runId);
-        })
-        .then(() => this.recordModel(run))
-        .catch((error: unknown) => {
-          this.logger.error('Cannot finalize run', {
-            runId,
-            error: String(error),
-          });
-        })
-        .finally(() => this.settling.delete(runId));
-      this.settling.set(runId, finished);
-    });
-    // The CLI may close stdin early on authentication or argument errors.
-    child.stdin
-      ?.on('error', () => {})
-      .end(
-        options.addedToPrompt
-          ? `${prompt}\n\n${options.addedToPrompt}`
-          : prompt,
-      );
+    const text = options.addedToPrompt
+      ? `${prompt}\n\n${options.addedToPrompt}`
+      : prompt;
+    const follow = (current: ChildProcess): void => {
+      current.on('error', (error) => {
+        run.error = error.message;
+      });
+      current.once('close', (code, signal) => {
+        if (code !== 0 && options.threadId && this.mustWait(run)) {
+          const retried = this.retry(run, options, follow).finally(() =>
+            this.pausing.delete(retried),
+          );
+          this.pausing.add(retried);
+          return;
+        }
+        cancelLimit();
+        this.settle(run, { code, signal });
+      });
+      // The CLI may close stdin early on authentication or argument errors.
+      current.stdin?.on('error', () => {}).end(text);
+    };
+    follow(child);
     // A short run can end below. The answer still describes the start.
     const started = { ...run };
     // Without its identity the run works, but it cannot be stopped.
@@ -558,6 +574,73 @@ export class RunService {
     // After the end, only the final state may be saved.
     if (run.status === 'running') save(run);
     return { ...started, cli: run.cli };
+  }
+
+  private settle(
+    run: Run,
+    exit: { code: number | null; signal: NodeJS.Signals | null },
+  ): void {
+    const { runId } = run;
+    const finished = this.finish(run, exit)
+      // After a failure here, the next status request tries again.
+      .finally(() => {
+        this.active.delete(runId);
+        this.registry.release(runId);
+      })
+      .then(() => this.recordModel(run))
+      .catch((error: unknown) => {
+        this.logger.error('Cannot finalize run', {
+          runId,
+          error: String(error),
+        });
+      })
+      .finally(() => this.settling.delete(runId));
+    this.settling.set(runId, finished);
+  }
+
+  /** A cloud thread accepts no prompt while its previous turn still runs. */
+  private mustWait({ target, directory }: Run): boolean {
+    return (
+      target === 'cloud' &&
+      !this.closing &&
+      !stopRequest(directory) &&
+      threadIsBusy(directory)
+    );
+  }
+
+  /** Starts the CLI again after a pause, unless the run was stopped. */
+  private async retry(
+    run: Run,
+    options: Options,
+    follow: (child: ChildProcess) => void,
+  ): Promise<void> {
+    const { runId, directory } = run;
+    let child: ChildProcess;
+    try {
+      run.waiting = true;
+      run.warning = threadBusy;
+      save(run);
+      const end = Date.now() + this.limits.retryMs;
+      while (Date.now() < end && !this.closing && !stopRequest(directory))
+        await sleep(Math.min(250, this.limits.retryMs));
+      if (this.closing || stopRequest(directory))
+        return this.settle(run, { code: 1, signal: null });
+      child = launch(directory, options, true);
+      this.active.set(runId, child);
+      await once(child, 'spawn');
+    } catch (error) {
+      run.error = String(error);
+      return this.settle(run, { code: 1, signal: null });
+    }
+    follow(child);
+    const cli = await identify(child.pid!).catch(() => undefined);
+    // After the end, only the final state may be saved.
+    if (run.status !== 'running' || this.active.get(runId) !== child) return;
+    run.cli = cli ?? run.cli;
+    delete run.waiting;
+    save(run);
+    // A stop request that came during the launch found no process to end.
+    if (run.cli && stopRequest(directory)) await terminate(run.cli, 10_000);
   }
 
   /** Stops the run when its time is up. Returns a function that cancels it. */
@@ -589,6 +672,9 @@ export class RunService {
       report.answered && (exit ? exit.code === 0 : report.turn === 'completed');
     run.stop = stopRequest(directory);
     run.exitCode = exit?.code;
+    // The note about a busy thread ends with the wait.
+    delete run.warning;
+    delete run.waiting;
     if (done) {
       run.status = report.question ? 'needs_input' : 'completed';
       run.question = report.question;
@@ -596,7 +682,16 @@ export class RunService {
         run.target === 'cloud' ? environmentWarning(directory) : undefined;
     } else if (run.stop) {
       run.status = 'stopped';
-      if (run.target === 'cloud') run.warning = cloudStopped;
+      if (run.target === 'cloud')
+        run.warning = threadIsBusy(directory) ? neverSent : cloudStopped;
+    } else if (
+      run.target === 'cloud' &&
+      report.turn === 'started' &&
+      disconnected(directory)
+    ) {
+      run.status = 'interrupted';
+      run.disconnected = true;
+      run.error = lostConnection;
     } else if (exit ? this.closing : report.turn !== 'failed') {
       run.status = 'interrupted';
       run.error = `Local CLI interrupted during server shutdown. ${interrupted[run.target]}`;
@@ -703,13 +798,14 @@ export class RunService {
   async stop(runId: string, reason?: string): Promise<StopResult> {
     let run = await this.status(runId);
     if (run.status !== 'running') return run;
-    if (!run.cli)
+    if (!run.cli && !run.waiting)
       throw new Error(
         'Cannot identify the Codex process of this run, so nothing was stopped. It was started by an older version of this server or has just started',
       );
     requestStop(run.directory, reason);
     // The cloud needs the CLI long enough to receive the interrupt.
-    await terminate(run.cli, run.target === 'cloud' ? 10_000 : 4000);
+    if (run.cli)
+      await terminate(run.cli, run.target === 'cloud' ? 10_000 : 4000);
     const deadline = Date.now() + 20_000;
     while ((run = await this.status(runId)).status === 'running') {
       if (Date.now() > deadline)
@@ -777,14 +873,15 @@ export class RunService {
     return page(run.directory, offset, limit, run.status === 'running');
   }
 
-  async result(runId: string): Promise<Run & { result: string | null }> {
+  /** `partial` holds the messages of a run that has no final answer. */
+  async result(
+    runId: string,
+  ): Promise<Run & { result: string | null; partial?: string }> {
     const run = await this.status(runId);
-    return {
-      ...run,
-      result: hasAnswer(run)
-        ? textFile(join(run.directory, 'result.md'))
-        : null,
-    };
+    if (hasAnswer(run))
+      return { ...run, result: textFile(join(run.directory, 'result.md')) };
+    const partial = await progressOf(run.directory);
+    return { ...run, result: null, ...(partial && { partial }) };
   }
 
   async close(): Promise<void> {
@@ -806,6 +903,8 @@ export class RunService {
         }
       }),
     );
+    // A pause ends at once and hands its run over to `settling`.
+    await Promise.all(this.pausing);
     await Promise.all(this.settling.values());
   }
 }
