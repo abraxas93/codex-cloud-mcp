@@ -1,6 +1,12 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import {
   call,
   client,
@@ -10,6 +16,7 @@ import {
   root,
   waitFor,
 } from './client.js';
+import { peer } from './peers.js';
 
 const localArgs = (sandbox: string, cwd: string): string[] => [
   'exec',
@@ -228,6 +235,135 @@ test('never resumes with an unknown model silently', async () => {
   expect(await failure('resume', local)).toContain('Pass model');
   expect((await call('list')).runs).toEqual([]);
   await commandOf('resume', { ...local, model: 'gpt-6-luna' });
+});
+
+test.each(['local', 'cloud'])(
+  'ignores a rejected %s resume when inheriting settings',
+  async (target) => {
+    const original = { model: 'gpt-6-luna', effort: 'low' };
+    const { run } = await commandOf('start', {
+      target,
+      prompt: 'echo',
+      ...original,
+    });
+    const { threadId } = run;
+    const rejected = await call('resume', {
+      threadId,
+      prompt: 'reject before turn',
+      ...(target === 'local' ? { model: 'gpt-6.1-sol' } : {}),
+      effort: 'high',
+    });
+    await waitFor(rejected.runId, { status: 'failed' });
+    if (target === 'local') rmSync(join(root, 'thread.json'));
+    const retry = await commandOf('resume', { threadId, prompt: 'echo' });
+    expect(retry.run).toMatchObject(original);
+    if (target === 'local')
+      expect(usedModel(retry.args)).toEqual([
+        '--model',
+        original.model,
+        '--effort',
+        original.effort,
+      ]);
+    else expect(retry.args).not.toContain('--effort');
+  },
+);
+
+test('fills only missing settings from compatible local history', async () => {
+  const model = 'gpt-6-luna';
+  const { run } = await commandOf('start', {
+    target: 'local',
+    prompt: 'echo',
+    model,
+    effort: 'low',
+  });
+  const resume = { threadId: run.threadId, prompt: 'echo' };
+  const path = join(root, 'thread.json');
+  writeFileSync(path, JSON.stringify({ model: null, reasoningEffort: 'high' }));
+  const next = await commandOf('resume', resume);
+  expect(usedModel(next.args)).toEqual(['--model', model, '--effort', 'high']);
+
+  writeFileSync(path, JSON.stringify({ model, reasoningEffort: null }));
+  const same = await commandOf('resume', resume);
+  expect(usedModel(same.args)).toEqual(['--model', model, '--effort', 'high']);
+
+  writeFileSync(
+    path,
+    JSON.stringify({ model: 'gpt-6.1-sol', reasoningEffort: null }),
+  );
+  const changed = await commandOf('resume', resume);
+  expect(changed.args).not.toContain('--effort');
+});
+
+test.each(['local', 'cloud'])(
+  'inherits settings after a %s turn ends with a question',
+  async (target) => {
+    const settings = { model: 'gpt-6-luna', effort: 'low' };
+    const { runId } = await call('start', {
+      target,
+      prompt: 'say QUESTION: Which file?',
+      ...settings,
+    });
+    const { status, threadId } = await call('wait', { runId });
+    expect(status).toBe('needs_input');
+    const next = await commandOf('resume', { prompt: 'echo', threadId });
+    expect(next.run).toMatchObject(settings);
+    if (target === 'local')
+      expect(usedModel(next.args)).toEqual([
+        '--model',
+        settings.model,
+        '--effort',
+        settings.effort,
+      ]);
+  },
+);
+
+test('a delayed lookup cannot copy a later turn from another MCP process', async () => {
+  const owner = await peer();
+  const pause = join(root, 'pause-read');
+  writeFileSync(pause, '');
+  const { runId } = await call(
+    'start',
+    { target: 'local', prompt: 'echo' },
+    owner.client,
+  );
+  try {
+    await vi.waitFor(
+      () => expect(existsSync(join(root, 'read-started'))).toBe(true),
+      { timeout: 10_000 },
+    );
+    const { threadId, status } = await call('status', { runId });
+    expect(status).toBe('completed');
+    const changed = { model: 'gpt-6-luna', effort: 'low' };
+    const next = await commandOf('resume', {
+      prompt: 'echo',
+      threadId,
+      ...changed,
+    });
+    expect(next.run).toMatchObject(changed);
+  } finally {
+    rmSync(pause, { force: true });
+  }
+  const original = await call('status', { runId }, owner.client);
+  expect(original).toMatchObject({ status: 'completed' });
+  expect(original).not.toHaveProperty('model');
+  expect(original).not.toHaveProperty('effort');
+});
+
+test('skips a thread snapshot updated outside MCP after the run ended', async () => {
+  writeFileSync(
+    join(root, 'thread.json'),
+    JSON.stringify({
+      model: 'gpt-6-luna',
+      reasoningEffort: 'low',
+      updatedAt: Math.floor(Date.now() / 1000) + 60,
+    }),
+  );
+  const { runId } = await call('start', { target: 'local', prompt: 'say OK' });
+  await waitFor(runId, { status: 'completed' });
+  const result = await call('result', { runId });
+  expect(result.result).toBe('OK');
+  expect(result).not.toHaveProperty('model');
+  expect(result).not.toHaveProperty('effort');
 });
 
 test('records the known model of a cloud thread without sending it', async () => {

@@ -64,6 +64,16 @@ export class RunRegistry {
     return undefined;
   }
 
+  /** Resumes are saved before launch. Treat tied timestamps as ambiguous. */
+  hasLaterRun(run: Run): boolean {
+    return this.saved().some(
+      (other) =>
+        other.threadId === run.threadId &&
+        other.runId !== run.runId &&
+        other.startedAt >= run.startedAt,
+    );
+  }
+
   /** The run ended. */
   release(runId: string): void {
     this.own.delete(runId);

@@ -29,6 +29,7 @@ const threadSchema = z.object({
   thread: z.object({
     model: z.string().nullish(),
     reasoningEffort: z.string().nullish(),
+    updatedAt: z.number().nullish(),
   }),
 });
 
@@ -73,18 +74,24 @@ export class ModelService {
   }
 
   /**
-   * Model and effort of the latest turn in a local thread. Codex stores them
-   * itself, so this also covers threads that this server knows nothing about.
+   * Current local thread settings and last update time in Unix seconds.
+   * Codex does not attribute these settings to a specific turn.
    */
-  async ofThread(threadId: string): Promise<ThreadSettings> {
+  async ofThread(
+    threadId: string,
+  ): Promise<ThreadSettings & { updatedAt?: number }> {
     const result = await askAppServer('thread settings', 'thread/read', {
       threadId,
     });
     const parsed = threadSchema.safeParse(result);
     if (!parsed.success)
       throw new Error('Codex app-server returned an unknown thread format');
-    const { model, reasoningEffort } = parsed.data.thread;
-    return { model: model ?? undefined, effort: reasoningEffort ?? undefined };
+    const { model, reasoningEffort, updatedAt } = parsed.data.thread;
+    return {
+      model: model ?? undefined,
+      effort: reasoningEffort ?? undefined,
+      updatedAt: updatedAt ?? undefined,
+    };
   }
 
   /** The defaults of config.toml, for runs that do not load that file. */

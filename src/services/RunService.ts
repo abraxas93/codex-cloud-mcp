@@ -224,6 +224,10 @@ const interrupted: Record<Target, string> = {
     'The local task stopped. Resume its threadId if present, or start again.',
 };
 
+function hasAnswer(run: Run): boolean {
+  return run.status === 'completed' || run.status === 'needs_input';
+}
+
 export class RunService {
   private readonly root = resolve(
     process.env.CODEX_CLOUD_DIR || join(homedir(), '.codex-cloud-mcp'),
@@ -296,6 +300,9 @@ export class RunService {
       (run) => run.threadId === request.threadId,
     );
     const known = history[0];
+    // A rejected resume already has a threadId and the requested settings
+    // on disk, even if the CLI never started a turn.
+    const answered = history.filter(hasAnswer);
     if (known && request.target && request.target !== known.target)
       throw new Error(`This thread belongs to target "${known.target}"`);
     const target = request.target ?? known?.target ?? 'cloud';
@@ -308,8 +315,8 @@ export class RunService {
     if (target === 'cloud') {
       // The cloud keeps both settings itself. Record them without sending them.
       const inherited = {
-        model: history.find((run) => run.model)?.model,
-        effort: history.find((run) => run.effort)?.effort,
+        model: answered.find((run) => run.model)?.model,
+        effort: answered.find((run) => run.effort)?.effort,
       };
       this.limits.checkModel(inherited.model);
       return this.run(prompt, { ...request, target, task }, id, inherited);
@@ -317,7 +324,7 @@ export class RunService {
     const cwd = request.cwd ?? known?.cwd;
     if (cwd) checkDirectory(cwd);
     if (request.model) await this.models.check(request.model, request.effort);
-    const settings = await this.localSettings(request, known);
+    const settings = await this.localSettings(request, answered[0]);
     this.limits.checkModel(settings.model);
     // A thread keeps its branch, unless it now has to work somewhere else.
     const previous = history.find((run) => run.worktree)?.worktree;
@@ -373,18 +380,25 @@ export class RunService {
         error: String(error),
       });
     }
-    if (!saved.model && known?.model) saved = known;
-    if (!model) {
-      if (!saved.model)
-        throw new Error(
-          'Cannot tell which model this thread used. Pass model to resume it',
-        );
-      return { model: saved.model, effort: effort ?? saved.effort };
-    }
-    // Another model may not know the effort of the previous one.
-    const keeps =
-      saved.effort && (await this.models.supports(model, saved.effort));
-    return { model, effort: keeps ? saved.effort : undefined };
+    const previous = saved.model ?? known?.model;
+    const selected = model ?? previous;
+    if (!selected)
+      throw new Error(
+        'Cannot tell which model this thread used. Pass model to resume it',
+      );
+    if (effort) return { model: selected, effort };
+    // Codex can report either field independently. Only fill in a missing
+    // effort from history when the previous model still matches.
+    const inherited =
+      saved.effort ?? (previous === known?.model ? known?.effort : undefined);
+    const effortModel = saved.effort ? saved.model : known?.model;
+    if (
+      inherited &&
+      (model || selected !== effortModel) &&
+      !(await this.models.supports(selected, inherited))
+    )
+      return { model: selected };
+    return { model: selected, effort: inherited };
   }
 
   private async reuse(runId: string): Promise<Submitted> {
@@ -574,12 +588,21 @@ export class RunService {
    */
   private async recordModel(run: Run): Promise<void> {
     const { runId, target, threadId } = run;
+    if (!hasAnswer(run)) return;
     if (target !== 'local' || !threadId || this.closing) return;
     if (run.model && run.effort) return;
     try {
-      const { model, effort } = await this.models.ofThread(threadId);
+      const { model, effort, updatedAt } = await this.models.ofThread(threadId);
+      // thread/read reports the current thread, which can already be on a
+      // later turn in another MCP process or outside this run directory.
+      if (
+        updatedAt !== undefined &&
+        run.finishedAt &&
+        updatedAt * 1000 > Date.parse(run.finishedAt)
+      )
+        return;
+      if (this.registry.hasLaterRun(run)) return;
       run.model ??= model;
-      // Another turn may have changed the thread since. Skip its effort.
       if (run.model === model) run.effort ??= effort;
       save(run);
     } catch (error) {
@@ -721,10 +744,9 @@ export class RunService {
     const run = await this.status(runId);
     return {
       ...run,
-      result:
-        run.status === 'completed' || run.status === 'needs_input'
-          ? textFile(join(run.directory, 'result.md'))
-          : null,
+      result: hasAnswer(run)
+        ? textFile(join(run.directory, 'result.md'))
+        : null,
     };
   }
 
