@@ -1,4 +1,4 @@
-import { createReadStream, lstatSync } from 'node:fs';
+import { createReadStream, existsSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseObject } from './AppServer.js';
@@ -108,26 +108,53 @@ export async function readReport(directory: string): Promise<Report> {
   return report;
 }
 
+/** In bytes of JSON text, because that is how the answer is sent. */
 const maxProgress = 200_000;
 
-/** What Codex wrote so far, for runs that end without a final answer. */
-export async function progressOf(directory: string): Promise<string> {
-  const messages: string[] = [];
-  const lines = createInterface({
-    input: createReadStream(join(directory, 'events.jsonl')),
-  });
-  for await (const text of lines) {
-    const event = parseObject(text);
+export interface Progress {
+  partial: string;
+  /** Older text was left out. All of it is in events.jsonl. */
+  partialTruncated?: true;
+}
+
+/** What Codex wrote so far, for runs that have no final answer. */
+export async function progressOf(directory: string): Promise<Progress> {
+  const path = join(directory, 'events.jsonl');
+  if (!existsSync(path)) return { partial: '' };
+  let text = '';
+  let truncated = false;
+  for await (const line of createInterface({ input: createReadStream(path) })) {
+    const event = parseObject(line);
     const item = event?.item as Record<string, unknown> | undefined;
     if (
-      event?.type === 'item.completed' &&
-      item?.type === 'agent_message' &&
-      typeof item.text === 'string'
+      event?.type !== 'item.completed' ||
+      item?.type !== 'agent_message' ||
+      typeof item.text !== 'string'
     )
-      messages.push(item.text);
+      continue;
+    text += (text && '\n\n') + item.text;
+    // The newest messages matter most. Every character needs at least a byte.
+    if (text.length > 2 * maxProgress) {
+      text = text.slice(-maxProgress);
+      truncated = true;
+    }
   }
-  // The newest messages matter most.
-  return messages.join('\n\n').slice(-maxProgress);
+  const partial = newest(text, maxProgress);
+  truncated ||= partial.length < text.length;
+  return { partial, ...(truncated && { partialTruncated: true }) };
+}
+
+/** The end of a text that fits into `limit` bytes of JSON, in whole characters. */
+function newest(text: string, limit: number): string {
+  let start = text.length;
+  for (let bytes = 0; start > 0;) {
+    const pair = start > 1 && text.codePointAt(start - 2)! > 0xffff;
+    const next = start - (pair ? 2 : 1);
+    bytes += Buffer.byteLength(JSON.stringify(text.slice(next, start))) - 2;
+    if (bytes > limit) break;
+    start = next;
+  }
+  return text.slice(start);
 }
 
 /** The command in a claim, without the punctuation of the sentence. */

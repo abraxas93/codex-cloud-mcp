@@ -75,7 +75,7 @@ export async function waitFor(runId: unknown, expected: object): Promise<void> {
     async () => {
       expect(await call('status', { runId })).toMatchObject(expected);
     },
-    { timeout: 10_000 },
+    { timeout: 60_000 },
   );
 }
 

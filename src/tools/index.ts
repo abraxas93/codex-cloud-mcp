@@ -271,7 +271,7 @@ export function registerTools(
     'result',
     {
       description:
-        'Get the exact final Markdown message for a run that is completed or needs input, or null with status and any error. Without a final answer, `partial` holds the messages that Codex wrote so far. They are progress notes, not a result.',
+        'Get the exact final Markdown message for a run that is completed or needs input, or null with status and any error. Without a final answer, `partial` holds the messages that Codex wrote so far, or an empty string. They are progress notes, not a result. `partialTruncated: true` means that older messages were left out: read them with events.',
       inputSchema: run,
       annotations: readOnly,
     },

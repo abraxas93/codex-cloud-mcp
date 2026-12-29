@@ -20,10 +20,21 @@ for await (const chunk of process.stdin.setEncoding('utf8')) input += chunk;
 // The server adds a note to prompts for a saved environment.
 const [prompt] = input.split('\n\nNote from codex-cloud-mcp:');
 if (
-  args.includes('resume') &&
+  (args.includes('resume') || prompt === 'refuse') &&
   existsSync(join(process.env.CODEX_CWD, 'busy'))
 ) {
-  process.stderr.write('Error: remote thread already has an active turn\n');
+  // The file can describe an unusual refusal.
+  const text = readFileSync(join(process.env.CODEX_CWD, 'busy'), 'utf8');
+  const { stdout, stderr, answer, signal } = JSON.parse(text || '{}');
+  if (stdout) process.stdout.write(stdout);
+  if (answer) writeFileSync(args[args.indexOf('-o') + 1], answer);
+  process.stderr.write(
+    stderr ?? 'Error: remote thread already has an active turn\n',
+  );
+  if (signal) {
+    process.kill(process.pid, signal);
+    await setTimeout(60_000);
+  }
   process.exit(1);
 }
 if (prompt === 'reject before turn') process.exit(1);
@@ -94,6 +105,10 @@ if (prompt.startsWith('script ')) {
     if (step.answer) writeFileSync(output, step.answer);
     if (step.hang)
       await new Promise((done) => globalThis.setTimeout(done, 60_000));
+    if (step.signal) {
+      process.kill(process.pid, step.signal);
+      await setTimeout(60_000);
+    }
     if (step.exit !== undefined) process.exit(step.exit);
   }
   send({ type: 'turn.completed' });

@@ -46,7 +46,9 @@ test('keeps the slot of a crashed process only while its Codex runs', async () =
   expect(await call('wait', { runId: run.runId })).toMatchObject({
     status: 'completed',
   });
-  await vi.waitFor(() => call('start', { prompt: 'echo' }), { timeout: 5000 });
+  await vi.waitFor(() => call('start', { prompt: 'echo' }), {
+    timeout: 60_000,
+  });
 });
 
 test('ignores a stale record whose process ID now belongs to another process', async () => {

@@ -19,7 +19,12 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Logger } from '../logger.js';
 import type { ModelService, ThreadSettings } from './ModelService.js';
-import { progressOf, readReport, writeInstructions } from './Outcome.js';
+import {
+  progressOf,
+  readReport,
+  writeInstructions,
+  type Progress,
+} from './Outcome.js';
 import {
   identify,
   isRunning,
@@ -148,6 +153,8 @@ function launch(
     env.TMPDIR = join(directory, 'tmp');
     mkdirSync(env.TMPDIR, { mode: 0o700 });
   }
+  // An answer must come from this attempt.
+  if (again) rmSync(join(directory, 'result.md'), { force: true });
   try {
     for (const file of ['events.jsonl', 'stderr.log']) {
       streams.push(openSync(join(directory, file), again ? 'w' : 'wx', 0o600));
@@ -226,7 +233,13 @@ function acquire(path: string): boolean {
 const environmentNote = `Note from codex-cloud-mcp: the cloud environment may still be starting. If it is reported as starting, pending or unavailable, wait and check again for up to two minutes before you give up. Repositories may be in subdirectories of the first working directory, so locate the one you need before you begin. If the environment is still not ready, stop and say so and do not guess the answer.`;
 
 const lostConnection =
-  'The connection to Codex Cloud was lost, but Codex may still be working there. Its messages so far are in `partial` of result. Call resume with this threadId and ask for the full final answer: the prompt is delivered when the current turn ends.';
+  'The connection to Codex Cloud was lost, but Codex may still be working there. Its messages so far are in `partial` of result.';
+
+const howToContinue =
+  'Call resume with this threadId and ask for the full final answer: the prompt is delivered when the current turn ends.';
+
+const unknownThread =
+  'The CLI did not report a threadId, so look for the task in Codex Cloud before you start it again.';
 
 const threadBusy =
   'Codex still works on the previous turn of this thread. The prompt is sent again until that turn ends. This wait counts toward maxMinutes.';
@@ -239,6 +252,12 @@ const interrupted: Record<Target, string> = {
   local:
     'The local task stopped. Resume its threadId if present, or start again.',
 };
+
+/** How the CLI ended. */
+interface Exit {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+}
 
 function hasAnswer(run: Run): boolean {
   return run.status === 'completed' || run.status === 'needs_input';
@@ -539,20 +558,24 @@ export class RunService {
     const text = options.addedToPrompt
       ? `${prompt}\n\n${options.addedToPrompt}`
       : prompt;
+    const end = (exit: Exit): void => {
+      cancelLimit();
+      this.settle(run, exit);
+    };
     const follow = (current: ChildProcess): void => {
       current.on('error', (error) => {
         run.error = error.message;
       });
       current.once('close', (code, signal) => {
-        if (code !== 0 && options.threadId && this.mustWait(run)) {
-          const retried = this.retry(run, options, follow).finally(() =>
+        // The CLI reports a refusal with exit code 1. A signal is no refusal.
+        if (code === 1 && options.threadId && this.mustWait(run)) {
+          const retried = this.retry(run, options, follow, end).finally(() =>
             this.pausing.delete(retried),
           );
           this.pausing.add(retried);
           return;
         }
-        cancelLimit();
-        this.settle(run, { code, signal });
+        end({ code, signal });
       });
       // The CLI may close stdin early on authentication or argument errors.
       current.stdin?.on('error', () => {}).end(text);
@@ -576,10 +599,7 @@ export class RunService {
     return { ...started, cli: run.cli };
   }
 
-  private settle(
-    run: Run,
-    exit: { code: number | null; signal: NodeJS.Signals | null },
-  ): void {
+  private settle(run: Run, exit: Exit): void {
     const { runId } = run;
     const finished = this.finish(run, exit)
       // After a failure here, the next status request tries again.
@@ -613,6 +633,7 @@ export class RunService {
     run: Run,
     options: Options,
     follow: (child: ChildProcess) => void,
+    end: (exit: Exit) => void,
   ): Promise<void> {
     const { runId, directory } = run;
     let child: ChildProcess;
@@ -620,24 +641,26 @@ export class RunService {
       run.waiting = true;
       run.warning = threadBusy;
       save(run);
-      const end = Date.now() + this.limits.retryMs;
-      while (Date.now() < end && !this.closing && !stopRequest(directory))
+      const next = Date.now() + this.limits.retryMs;
+      while (Date.now() < next && !this.closing && !stopRequest(directory))
         await sleep(Math.min(250, this.limits.retryMs));
       if (this.closing || stopRequest(directory))
-        return this.settle(run, { code: 1, signal: null });
+        return end({ code: 1, signal: null });
       child = launch(directory, options, true);
       this.active.set(runId, child);
       await once(child, 'spawn');
     } catch (error) {
       run.error = String(error);
-      return this.settle(run, { code: 1, signal: null });
+      return end({ code: 1, signal: null });
     }
     follow(child);
+    // The note stays on disk until `stop` can find the new process.
     const cli = await identify(child.pid!).catch(() => undefined);
     // After the end, only the final state may be saved.
     if (run.status !== 'running' || this.active.get(runId) !== child) return;
-    run.cli = cli ?? run.cli;
+    run.cli = cli;
     delete run.waiting;
+    delete run.warning;
     save(run);
     // A stop request that came during the launch found no process to end.
     if (run.cli && stopRequest(directory)) await terminate(run.cli, 10_000);
@@ -653,7 +676,7 @@ export class RunService {
             runId,
             error: String(error),
           });
-          if (this.active.has(runId)) timer = setTimeout(expire, 60_000);
+          if (this.active.has(runId)) timer = setTimeout(expire, 5000);
         },
       );
     };
@@ -662,14 +685,13 @@ export class RunService {
   }
 
   /** Saves the final state. `exit` is unknown after the owner was lost. */
-  private async finish(
-    run: Run,
-    exit?: { code: number | null; signal: NodeJS.Signals | null },
-  ): Promise<void> {
+  private async finish(run: Run, exit?: Exit): Promise<void> {
     const { runId, directory, worktree } = run;
     const report = await readReport(directory);
     const done =
       report.answered && (exit ? exit.code === 0 : report.turn === 'completed');
+    const unsent = run.target === 'cloud' && threadIsBusy(directory);
+    findThread(run);
     run.stop = stopRequest(directory);
     run.exitCode = exit?.code;
     // The note about a busy thread ends with the wait.
@@ -683,18 +705,21 @@ export class RunService {
     } else if (run.stop) {
       run.status = 'stopped';
       if (run.target === 'cloud')
-        run.warning = threadIsBusy(directory) ? neverSent : cloudStopped;
+        run.warning = unsent ? neverSent : cloudStopped;
     } else if (
       run.target === 'cloud' &&
       report.turn === 'started' &&
+      (!exit || exit.code === 1) &&
       disconnected(directory)
     ) {
       run.status = 'interrupted';
       run.disconnected = true;
-      run.error = lostConnection;
+      run.error = `${lostConnection} ${run.threadId ? howToContinue : unknownThread}`;
     } else if (exit ? this.closing : report.turn !== 'failed') {
       run.status = 'interrupted';
-      run.error = `Local CLI interrupted during server shutdown. ${interrupted[run.target]}`;
+      run.error = unsent
+        ? `The server ended during the wait. ${neverSent}`
+        : `Local CLI interrupted during server shutdown. ${interrupted[run.target]}`;
     } else {
       run.status = 'failed';
       run.error =
@@ -702,7 +727,6 @@ export class RunService {
           ? 'Codex exited without writing result.md'
           : `Codex exited (${exit?.signal ?? exit?.code ?? 'unknown code'}): ${report.error || diagnostic(directory) || run.error || 'see events.jsonl'}`;
     }
-    findThread(run);
     run.outcome = { tests: report.tests, testSummary: report.testSummary };
     if (worktree)
       run.outcome.git = await saveWork(
@@ -766,6 +790,8 @@ export class RunService {
     if (run.status !== 'running') return run;
     findThread(run);
     if (await this.registry.hasOwner(run)) return run;
+    // A waiting run has no process, so its record can be finished right away.
+    if (!run.cli && run.waiting) return this.recover(run);
     if (!run.cli) {
       run.status = 'interrupted';
       run.error = `Lost contact with the local CLI. ${interrupted[run.target]}`;
@@ -876,12 +902,11 @@ export class RunService {
   /** `partial` holds the messages of a run that has no final answer. */
   async result(
     runId: string,
-  ): Promise<Run & { result: string | null; partial?: string }> {
+  ): Promise<Run & { result: string | null } & Partial<Progress>> {
     const run = await this.status(runId);
     if (hasAnswer(run))
       return { ...run, result: textFile(join(run.directory, 'result.md')) };
-    const partial = await progressOf(run.directory);
-    return { ...run, result: null, ...(partial && { partial }) };
+    return { ...run, result: null, ...(await progressOf(run.directory)) };
   }
 
   async close(): Promise<void> {

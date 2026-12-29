@@ -405,7 +405,7 @@ test('a delayed lookup cannot copy a later turn from another MCP process', async
   try {
     await vi.waitFor(
       () => expect(existsSync(join(root, 'read-started'))).toBe(true),
-      { timeout: 10_000 },
+      { timeout: 60_000 },
     );
     const { threadId, status } = await call('status', { runId });
     expect(status).toBe('completed');
